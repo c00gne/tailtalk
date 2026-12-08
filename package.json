@@ -1,0 +1,25 @@
+{
+  "name": "tailtalk",
+  "version": "1.1.0",
+  "description": "Voice and text chat over your Tailscale network",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/server.test.js",
+    "prepare:electron": "node node_modules/electron/install.js",
+    "dist": "npm run prepare:electron && npx --yes electron-builder@26.18.0 --win portable"
+  },
+  "devDependencies": {
+    "electron": "45.6.1"
+  },
+  "build": {
+    "appId": "local.tailtalk",
+    "productName": "Tailtalk",
+    "artifactName": "Tailtalk-${version}-${os}-${arch}.${ext}",
+    "win": { "target": ["portable"] },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ]
+  }
+}

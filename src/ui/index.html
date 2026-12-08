@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'">
+  <title>Tailtalk</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="wallpaper"></div>
+  <section id="login">
+    <form id="loginForm" class="card">
+      <h1>Tailtalk</h1>
+      <p id="selfInfo" class="dim">Checking Tailscale…</p>
+      <label>Your name <input id="name" maxlength="32" required></label>
+      <label>Server password <input id="password" type="password" maxlength="100" placeholder="Recommended when hosting" autocomplete="off"></label>
+      <button type="button" id="hostBtn" class="primary">Host a server on this computer</button>
+      <div class="or">or join a friend</div>
+      <label>Their Tailscale IP or MagicDNS name
+        <span class="row"><input id="address" placeholder="100.x.y.z"><button class="primary">Join</button></span>
+      </label>
+      <div class="row between"><span class="dim">Servers on your tailnet</span><button type="button" id="refresh">Refresh</button></div>
+      <div id="servers"></div>
+      <p id="error" role="alert"></p>
+      <button type="button" class="openTheme">🎨 Customize look</button>
+    </form>
+  </section>
+
+  <main id="app" hidden>
+    <nav id="rail">
+      <div class="serverIcon" id="serverIcon">T</div>
+      <button class="serverIcon openTheme" title="Customize look">🎨</button>
+      <button class="serverIcon leave" id="leaveServer" title="Leave server">⏻</button>
+    </nav>
+
+    <aside id="sidebar">
+      <header><span id="serverName" class="who"></span><span class="headerButtons"><button class="openTheme" title="Customize look">🎨</button><button id="leaveServer2" title="Leave server">⏻</button></span></header>
+      <div class="scroll">
+        <h3>Text channels</h3><div id="textChannels"></div>
+        <h3>Voice channels</h3><div id="voiceChannels"></div>
+      </div>
+      <div id="voicePanel" hidden>
+        <div><strong>Voice connected</strong><div class="dim" id="voiceStatus"></div></div>
+        <button id="hangup" title="Leave voice">Leave</button>
+      </div>
+      <footer id="userPanel">
+        <div class="avatar" id="myAvatar"></div>
+        <div id="myName"></div>
+        <button id="muteBtn" aria-pressed="false">Mute</button>
+        <button id="deafenBtn" aria-pressed="false">Deafen</button>
+        <button id="settingsBtn" title="Settings">⚙</button>
+      </footer>
+    </aside>
+
+    <section id="chat">
+      <header id="channelName"></header>
+      <div id="messages" class="scroll"></div>
+      <form id="composer"><button type="button" id="attachBtn" title="Send a photo or file">＋</button><input id="filePicker" type="file" hidden><input id="message" maxlength="2000" autocomplete="off" placeholder="Write a message…"></form>
+    </section>
+
+    <aside id="members" class="scroll"></aside>
+  </main>
+
+  <dialog id="settings">
+    <h2>Voice settings</h2>
+    <label>Microphone <select id="mic"></select></label>
+    <label>Speakers <select id="speaker"></select></label>
+    <label class="check"><input type="checkbox" id="ns"> Noise suppression</label>
+    <label class="check"><input type="checkbox" id="echo"> Echo cancellation</label>
+    <label class="check"><input type="checkbox" id="agc"> Automatic gain control</label>
+    <label>Noise gate threshold: <output id="gateValue"></output>
+      <input type="range" id="gate" min="-100" max="-20">
+    </label>
+    <div id="meter"><div id="level"></div><div id="mark"></div></div>
+    <p class="dim">The meter moves while you are in a voice channel. Set the line just above your room noise.</p>
+    <h2>Performance</h2>
+    <label class="check"><input type="checkbox" id="lowMemory"> Low memory mode (no GPU, restart needed)</label>
+    <h2>Shared files</h2>
+    <p class="dim">Files sent in chat are stored here on this computer and can be downloaded by everyone in this server.</p>
+    <p id="shareFolderPath" class="dim"></p>
+    <button id="shareFolder">Choose storage folder</button>
+    <h2>Global hotkeys</h2>
+    <label>Mute / unmute <input id="keyMute" class="hotkey" readonly></label>
+    <label>Deafen / undeafen <input id="keyDeafen" class="hotkey" readonly></label>
+    <p class="dim">Click a box and press the keys. Backspace clears it, Esc cancels.</p>
+    <p id="hotkeyError" role="alert"></p>
+    <button id="closeSettings" class="primary">Done</button>
+  </dialog>
+
+
+  <aside id="themeEditor" hidden aria-label="Theme editor">
+    <header>Customize <button id="closeTheme">Done</button></header>
+    <div class="scroll">
+      <h2>Presets</h2><div id="presets"></div>
+      <h2>Colours</h2>
+      <div class="swatches"><label class="swatch"><input type="color" data-theme="base"> Chat</label><label class="swatch"><input type="color" data-theme="side"> Sidebar</label><label class="swatch"><input type="color" data-theme="rail"> Edge</label><label class="swatch"><input type="color" data-theme="text"> Text</label><label class="swatch"><input type="color" data-theme="accent"> Accent</label><label class="swatch"><input type="color" data-theme="accent2"> Gradient</label></div>
+      <h2>Background</h2>
+      <label class="check"><input type="checkbox" data-theme="gradient"> Gradient from Accent to Gradient colour</label>
+      <label>Photo <input type="file" id="wallpaperFile" accept="image/*"></label>
+      <button id="removeWallpaper">Remove photo</button>
+      <label>Blur <input type="range" data-theme="blur" min="0" max="30" step="1"></label><label>Darken or fade <input type="range" data-theme="dim" min="0" max="90" step="1"></label><label>Panel opacity <input type="range" data-theme="opacity" min="20" max="100" step="1"></label>
+      <h2>Layout</h2>
+      <label>Gaps between panels <input type="range" data-theme="gap" min="0" max="20" step="1"></label><label>Corner roundness <input type="range" data-theme="radius" min="0" max="24" step="1"></label><label>Text size <input type="range" data-theme="size" min="12" max="18" step="1"></label>
+      <label>Font <select data-theme="font"><option value="system">System</option><option value="mono">Monospace</option><option value="serif">Serif</option><option value="rounded">Rounded</option></select></label>
+      <label class="check"><input type="checkbox" data-theme="compact"> Compact messages</label>
+      <label class="check"><input type="checkbox" data-theme="flip"> Sidebar on the right</label>
+      <label class="check"><input type="checkbox" data-theme="members"> Show member list</label>
+      <label class="check"><input type="checkbox" data-theme="showRail"> Show edge bar</label>
+      <h2>Custom CSS</h2>
+      <textarea data-theme="css" rows="6" spellcheck="false" placeholder=".msg b { color: hotpink; }"></textarea>
+      <h2>Share</h2>
+      <div class="row"><button id="exportTheme">Export theme</button><label class="fileButton">Import theme<input type="file" id="importTheme" accept=".json"></label></div>
+      <p id="themeError" role="alert"></p>
+      <p class="dim">Ctrl+Shift+Backspace resets the look if custom CSS breaks it.</p>
+    </div>
+  </aside>
+
+  <script src="ice.js"></script>
+  <script src="theme.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
