@@ -4,7 +4,7 @@
   "description": "Voice and text chat over your Tailscale network",
   "main": "src/main.js",
   "scripts": {
-    "start": "electron .",
+    "start": "npm run prepare:electron && electron .",
     "test": "node --test test/server.test.js",
     "prepare:electron": "node node_modules/electron/install.js",
     "dist": "npm run prepare:electron && npx --yes electron-builder@26.18.0 --win portable"

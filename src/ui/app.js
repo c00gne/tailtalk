@@ -405,7 +405,7 @@ function addMessage(m) {
     const button = el('button', 'attachment', `⬇  ${m.file.name} · ${(m.file.size / 1024 / 1024).toFixed(m.file.size < 1024 * 1024 ? 3 : 1)} MB`);
     button.onclick = async () => {
       try { await api.downloadFile({ id: m.file.id, name: m.file.name }); }
-      catch (err) { $('error').textContent = err.message; }
+      catch (err) { $('chatNotice').textContent = err.message; }
     };
     body.append(button);
   }
@@ -533,12 +533,12 @@ $('attachBtn').onclick = () => $('filePicker').click();
 $('filePicker').onchange = async () => {
   const file = $('filePicker').files[0];
   if (!file) return;
-  if (file.size > 100 * 1024 * 1024) { $('error').textContent = 'Choose a file smaller than 100 MB'; $('filePicker').value = ''; return; }
-  $('error').textContent = 'Sending file…';
+  if (file.size > 100 * 1024 * 1024) { $('chatNotice').textContent = 'Choose a file smaller than 100 MB'; $('filePicker').value = ''; return; }
+  $('chatNotice').textContent = 'Sending file…';
   try {
     await api.uploadFile({ name: file.name, type: file.type, channel, data: await file.arrayBuffer() });
-    $('error').textContent = '';
-  } catch (err) { $('error').textContent = err.message; }
+    $('chatNotice').textContent = '';
+  } catch (err) { $('chatNotice').textContent = err.message; }
   $('filePicker').value = '';
 };
 $('muteBtn').onclick = () => toggle('mute');
