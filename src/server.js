@@ -33,6 +33,7 @@ const digest = (v) => crypto.createHash('sha256').update(v).digest();
 
 const MAX_HISTORY_BYTES = 16 * 1024 * 1024;
 const MAX_FILE_BYTES = 100 * 1024 * 1024;
+const MAX_SHARED_BYTES = 1024 * 1024 * 1024;
 const validMessage = (m) => typeof m?.name === 'string' && m.name.length <= 32
   && typeof m.text === 'string' && m.text.length <= 2000 && Number.isFinite(m.at);
 
@@ -55,11 +56,23 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
   const posts = limiter(600, 10000);
   const chats = limiter(8, 5000);
   const uploads = limiter(10, 60000);
+  const downloads = limiter(120, 60000);
   const users = new Map(); // token -> user
   let history = Object.fromEntries(TEXT_CHANNELS.map((c) => [c, []]));
   let voiceSeq = 0;
   let saveTimer = null;
   let fileDir = sharedDir;
+  let activeUploads = 0;
+  const managedBytes = (dir) => {
+    try {
+      return fs.readdirSync(dir, { withFileTypes: true }).reduce((sum, entry) => {
+        if (!entry.isFile() || !/^\.tailtalk-[\da-f-]{36}$/i.test(entry.name)) return sum;
+        const stat = fs.statSync(path.join(dir, entry.name));
+        return sum + (stat.isFile() ? stat.size : 0);
+      }, 0);
+    } catch { return 0; }
+  };
+  let usedStorage = managedBytes(fileDir);
 
   if (historyFile) {
     try {
@@ -82,6 +95,13 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
       console.error('Could not save chat history:', err.message);
     }
   };
+  const removeFile = (message) => {
+    const id = message?.file?.id;
+    if (!fileDir || !/^[\da-f-]{36}$/i.test(String(id || ''))) return;
+    fs.rm(path.join(fileDir, `.tailtalk-${id}`), (err) => {
+      if (!err) usedStorage = Math.max(0, usedStorage - Number(message.file.size || 0));
+    });
+  };
 
   const emit = (user, type, data) => {
     if (user.res.writableLength > MAX_BACKLOG) return user.res.destroy();
@@ -98,7 +118,7 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
       if (!text || !TEXT_CHANNELS.includes(channel) || !chats.hit(user.id)) return;
       const message = { id: crypto.randomUUID(), authorId: user.id, name: user.name, login: user.login, text, at: Date.now() };
       history[channel].push(message);
-      if (history[channel].length > HISTORY_LIMIT) history[channel].shift();
+      if (history[channel].length > HISTORY_LIMIT) removeFile(history[channel].shift());
       saveTimer ??= setTimeout(save, 1000);
       broadcast('chat', { channel, message });
     },
@@ -125,13 +145,11 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
       const index = history[channel].findIndex((m) => m.id === id && m.authorId === user.id);
       if (index < 0) return;
       const [message] = history[channel].splice(index, 1);
-      if (message.file?.id && fileDir) fs.rm(path.join(fileDir, `.tailtalk-${message.file.id}`), { force: true }, () => {});
+      removeFile(message);
       saveTimer ??= setTimeout(save, 1000);
       broadcast('delete', { channel, id });
     },
   };
-
-  const authorized = (req) => users.has(req.headers['x-token']);
 
   const server = http.createServer({ connectionsCheckingInterval: 5000 }, async (req, res) => {
     if (!allowed(req)) return res.writeHead(403).end();
@@ -148,6 +166,7 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
       if (!uploads.hit(user.id)) return res.writeHead(429).end();
       const size = Number(req.headers['content-length']);
       if (!fileDir || !Number.isSafeInteger(size) || size < 1 || size > MAX_FILE_BYTES) return res.writeHead(413).end();
+      if (usedStorage + size > MAX_SHARED_BYTES) return res.writeHead(507).end();
       let requestedName = String(req.headers['x-file-name'] || 'file');
       try { requestedName = decodeURIComponent(requestedName); } catch { /* use the raw, sanitized value */ }
       const name = path.basename(requestedName).replace(/[\x00-\x1f<>:"/\\|?*]/g, '_').slice(0, 180) || 'file';
@@ -156,17 +175,26 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
       const channel = TEXT_CHANNELS.includes(req.headers['x-channel']) ? req.headers['x-channel'] : 'general';
       const id = crypto.randomUUID();
       const target = path.join(fileDir, `.tailtalk-${id}`);
-      fs.mkdirSync(fileDir, { recursive: true });
+      try { fs.mkdirSync(fileDir, { recursive: true }); } catch { return res.writeHead(500).end(); }
       const out = fs.createWriteStream(target, { flags: 'wx' });
+      usedStorage += size;
+      activeUploads++;
+      let reserved = true;
+      let uploadFinished = false;
+      const finishUpload = () => { if (!uploadFinished) { activeUploads--; uploadFinished = true; } };
+      const releaseSpace = () => { if (reserved) { usedStorage -= size; reserved = false; } };
       let received = 0;
       req.on('data', (chunk) => { received += chunk.length; if (received > size || received > MAX_FILE_BYTES) req.destroy(); });
+      req.on('aborted', () => { finishUpload(); releaseSpace(); out.destroy(); fs.rm(target, { force: true }, () => {}); });
       req.on('error', () => out.destroy());
-      out.on('error', () => { fs.rm(target, { force: true }, () => {}); if (!res.headersSent) res.writeHead(500).end(); });
+      out.on('error', () => { finishUpload(); releaseSpace(); fs.rm(target, { force: true }, () => {}); if (!res.headersSent) res.writeHead(500).end(); });
       out.on('finish', () => {
-        if (received !== size) { fs.rm(target, { force: true }, () => {}); return res.writeHead(400).end(); }
+        finishUpload();
+        if (received !== size) { releaseSpace(); fs.rm(target, { force: true }, () => {}); return res.writeHead(400).end(); }
+        reserved = false;
         const message = { id: crypto.randomUUID(), authorId: user.id, name: user.name, login: user.login, text: '', at: Date.now(), file: { id, name, type, size } };
         history[channel].push(message);
-        if (history[channel].length > HISTORY_LIMIT) history[channel].shift();
+        if (history[channel].length > HISTORY_LIMIT) removeFile(history[channel].shift());
         saveTimer ??= setTimeout(save, 1000);
         broadcast('chat', { channel, message });
         res.writeHead(201, { 'content-type': 'application/json' }).end(JSON.stringify(message.file));
@@ -176,14 +204,18 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
     }
 
     if (req.method === 'GET' && url.pathname.startsWith('/download/')) {
-      if (!authorized(req)) return res.writeHead(401).end();
+      const user = users.get(req.headers['x-token']);
+      if (!user) return res.writeHead(401).end();
+      if (!downloads.hit(user.id)) return res.writeHead(429).end();
       const id = url.pathname.slice('/download/'.length);
       if (!/^[\da-f-]{36}$/i.test(id) || !fileDir) return res.writeHead(404).end();
       const file = path.join(fileDir, `.tailtalk-${id}`);
       fs.stat(file, (err, stat) => {
         if (err || !stat.isFile() || stat.size > MAX_FILE_BYTES) return res.writeHead(404).end();
-        res.writeHead(200, { 'content-length': stat.size, 'content-type': 'application/octet-stream', 'cache-control': 'no-store' });
-        fs.createReadStream(file).pipe(res);
+        res.writeHead(200, { 'content-length': stat.size, 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+        const stream = fs.createReadStream(file);
+        stream.on('error', () => { if (!res.headersSent) res.writeHead(404).end(); else res.destroy(); });
+        stream.pipe(res);
       });
       return;
     }
@@ -264,7 +296,11 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
         server.closeAllConnections();
         return new Promise((done) => server.close(done));
       },
-      setSharedDir(dir) { fileDir = dir; },
+      setSharedDir(dir) {
+        if (activeUploads) throw new Error('An upload is still in progress');
+        fileDir = dir;
+        usedStorage = managedBytes(dir);
+      },
     }));
   });
 }

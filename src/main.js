@@ -1,4 +1,4 @@
-const { app, BrowserWindow, globalShortcut, ipcMain, protocol, net, session, shell, Menu, dialog } = require('electron');
+const { app, BrowserWindow, globalShortcut, ipcMain, protocol, net, session, shell, Menu, dialog, desktopCapturer } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -26,6 +26,8 @@ let server = null;
 let client = null;
 let sharedDir = path.join(app.getPath('userData'), 'Tailtalk Shared');
 try { sharedDir = fs.readFileSync(path.join(app.getPath('userData'), 'shared-dir.txt'), 'utf8').trim() || sharedDir; } catch { /* first run */ }
+let screenSources = new Map();
+let selectedScreen = null;
 
 const toUI = (channel, data) => { if (win && !win.isDestroyed()) win.webContents.send(channel, data); };
 
@@ -104,28 +106,67 @@ handle('getShareFolder', async () => sharedDir);
 handle('shareFolder', async () => {
   const choice = await dialog.showOpenDialog(win, { title: 'Choose where shared files are stored', properties: ['openDirectory', 'createDirectory'] });
   if (choice.canceled || !choice.filePaths[0]) return sharedDir;
-  sharedDir = path.join(choice.filePaths[0], 'Tailtalk Shared');
-  fs.mkdirSync(sharedDir, { recursive: true });
+  const nextDir = path.join(choice.filePaths[0], 'Tailtalk Shared');
+  if (nextDir === sharedDir) return sharedDir;
+  fs.mkdirSync(nextDir, { recursive: true });
+  const copied = [];
+  try {
+    if (fs.existsSync(sharedDir)) {
+      for (const name of fs.readdirSync(sharedDir)) {
+        if (!/^\.tailtalk-[\da-f-]{36}$/i.test(name)) continue;
+        const from = path.join(sharedDir, name);
+        if (!fs.statSync(from).isFile()) continue;
+        const to = path.join(nextDir, name);
+        fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+        copied.push([from, to]);
+      }
+    }
+    server?.setSharedDir(nextDir);
+  } catch (err) {
+    for (const [, to] of copied) fs.rmSync(to, { force: true });
+    throw new Error(err.message === 'An upload is still in progress' ? 'Wait for file uploads to finish before changing folders.' : `Could not move shared files: ${err.message}`);
+  }
+  for (const [from] of copied) fs.rmSync(from, { force: true });
+  sharedDir = nextDir;
   fs.writeFileSync(path.join(app.getPath('userData'), 'shared-dir.txt'), sharedDir, 'utf8');
-  server?.setSharedDir(sharedDir);
   return sharedDir;
 });
 
 handle('uploadFile', async (file) => {
   if (!client) throw new Error('Join a server before sending files');
-  const data = Buffer.from(file.data);
-  if (!data.length || data.length > 100 * 1024 * 1024) throw new Error('Choose a file smaller than 100 MB');
-  return client.upload({ name: String(file.name || 'file'), type: String(file.type || ''), channel: String(file.channel || 'general'), data });
+  const choice = await dialog.showOpenDialog(win, { title: 'Choose a photo or file to send', properties: ['openFile'] });
+  if (choice.canceled || !choice.filePaths[0]) return false;
+  return client.uploadFile(choice.filePaths[0], String(file.channel || 'general'));
 });
 
 handle('downloadFile', async ({ id, name }) => {
   if (!client) throw new Error('Not connected to a server');
   const choice = await dialog.showSaveDialog(win, { title: 'Save shared file', defaultPath: path.basename(name || 'download') });
   if (choice.canceled || !choice.filePath) return false;
-  const data = await client.downloadFile(String(id));
-  fs.writeFileSync(choice.filePath, data);
+  await client.downloadFile(String(id), choice.filePath);
   return true;
 });
+
+handle('previewFile', async ({ id, type, size }) => {
+  if (!client || !/^image\/(?:png|jpeg|gif|webp|bmp|avif)$/i.test(String(type)) || Number(size) > 8 * 1024 * 1024) return null;
+  return client.previewFile(String(id));
+});
+
+handle('screenSources', async () => {
+  const allSources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 240, height: 140 }, fetchWindowIcons: false });
+  const sources = allSources.slice(0, 32);
+  screenSources = new Map(sources.map((source) => [source.id, source]));
+  selectedScreen = null;
+  return sources.map((source) => ({ id: source.id, name: source.name, thumbnail: source.thumbnail.toDataURL() }));
+});
+
+handle('armScreenSource', async (id) => {
+  const source = screenSources.get(String(id));
+  if (!source) throw new Error('That screen is no longer available. Open the picker again.');
+  selectedScreen = { source, expires: Date.now() + 30000 };
+  return true;
+});
+handle('disarmScreenSource', async () => { selectedScreen = null; });
 
 ipcMain.on('send', (e, message) => { if (ours(e)) client?.send(message); });
 
@@ -153,15 +194,30 @@ app.on('second-instance', () => { win?.restore(); win?.focus(); });
 
 app.whenReady().then(() => {
   protocol.handle('app', (req) => {
-    const file = path.join(UI, decodeURIComponent(new URL(req.url).pathname));
+    const requestUrl = new URL(req.url);
+    if (requestUrl.hostname !== 'tailtalk') return new Response('Not found', { status: 404 });
+    const file = path.join(UI, decodeURIComponent(requestUrl.pathname));
     if (!file.startsWith(UI + path.sep)) return new Response('Not found', { status: 404 });
     return net.fetch(pathToFileURL(file).toString());
   });
-  const mine = (url) => String(url).startsWith('app://tailtalk');
+  const mine = (value) => {
+    try { const url = new URL(String(value)); return url.protocol === 'app:' && url.hostname === 'tailtalk'; }
+    catch { return false; }
+  };
   const wanted = ['media', 'speaker-selection'];
-  session.defaultSession.setPermissionRequestHandler((wc, permission, done, details) => done(
-    wanted.includes(permission) && mine(wc.getURL()) && !details.mediaTypes?.includes('video')));
-  session.defaultSession.setPermissionCheckHandler((_wc, permission, origin) => wanted.includes(permission) && mine(origin));
+  const canCapture = () => !!selectedScreen && selectedScreen.expires > Date.now();
+  session.defaultSession.setPermissionRequestHandler((wc, permission, done, details) => {
+    if (permission === 'display-capture') return done(mine(wc.getURL()) && canCapture() && details.mediaTypes?.includes('video'));
+    done(wanted.includes(permission) && mine(wc.getURL()) && !details.mediaTypes?.includes('video'));
+  });
+  session.defaultSession.setPermissionCheckHandler((_wc, permission, origin) =>
+    permission === 'display-capture' ? mine(origin) && canCapture() : wanted.includes(permission) && mine(origin));
+  session.defaultSession.setDisplayMediaRequestHandler((request, done) => {
+    const selection = selectedScreen;
+    selectedScreen = null;
+    const trusted = mine(request.frame?.url) && selection?.expires > Date.now() && request.videoRequested;
+    done(trusted ? { video: selection.source } : null);
+  });
   if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
   createWindow();
   app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) createWindow(); });

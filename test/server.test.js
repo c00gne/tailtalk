@@ -13,11 +13,12 @@ function user(port, name) {
   const events = [];
   const waiting = [];
   const client = connect({
-    ip: '127.0.0.1', port, name, onClose: () => {},
+    ip: '127.0.0.1', port, name, onClose: (reason) => { events.push({ type: 'close', reason }); waiting.forEach((w) => w()); },
     onEvent: (e) => { events.push(e); waiting.forEach((w) => w()); },
   });
-  const next = (match) => new Promise((resolve) => {
-    const check = () => { const found = events.find(match); if (found) resolve(found); };
+  const next = (match) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for an event; received: ${events.map((e) => e.type === 'close' ? `close(${e.reason})` : e.type).join(', ')}`)), 10000);
+    const check = () => { const found = events.find(match); if (found) { clearTimeout(timer); resolve(found); } };
     waiting.push(check);
     check();
   });
@@ -27,25 +28,29 @@ function user(port, name) {
 test('chat, voice membership and signalling', async () => {
   const server = await startServer({ host: '127.0.0.1', port: 0 });
   const a = user(server.port, 'a');
-  const wa = await a.next((e) => e.type === 'welcome');
-  const b = user(server.port, 'b');
-  const wb = await b.next((e) => e.type === 'welcome');
+  let b;
+  try {
+    const wa = await a.next((e) => e.type === 'welcome');
+    b = user(server.port, 'b');
+    const wb = await b.next((e) => e.type === 'welcome');
 
-  a.client.send({ type: 'chat', channel: 'general', text: 'привіт' });
-  assert.equal((await b.next((e) => e.type === 'chat')).message.text, 'привіт');
+    a.client.send({ type: 'chat', channel: 'general', text: 'привіт' });
+    assert.equal((await b.next((e) => e.type === 'chat')).message.text, 'привіт');
 
-  // No signalling between people who are not in the same voice channel.
-  await a.client.send({ type: 'signal', to: wb.id, payload: { n: 1 } });
-  await a.client.send({ type: 'voice', channel: 'Lounge' });
-  await b.client.send({ type: 'voice', channel: 'Lounge' });
-  await a.client.send({ type: 'signal', to: wb.id, payload: { n: 2 } });
-  const signal = await b.next((e) => e.type === 'signal');
-  assert.deepEqual([signal.from, signal.payload.n], [wa.id, 2]);
+    // No signalling between people who are not in the same voice channel.
+    await a.client.send({ type: 'signal', to: wb.id, payload: { n: 1 } });
+    await a.client.send({ type: 'voice', channel: 'Lounge' });
+    await b.client.send({ type: 'voice', channel: 'Lounge' });
+    await a.client.send({ type: 'signal', to: wb.id, payload: { n: 2 } });
+    const signal = await b.next((e) => e.type === 'signal');
+    assert.deepEqual([signal.from, signal.payload.n], [wa.id, 2]);
 
-  assert.equal((await probe('127.0.0.1', server.port)).users, 2);
-  a.client.close();
-  b.client.close();
-  await server.close();
+    assert.equal((await probe('127.0.0.1', server.port)).users, 2);
+  } finally {
+    a.client.close();
+    b?.client.close();
+    await server.close();
+  }
 });
 
 test('web pages are rejected', async () => {
@@ -92,6 +97,44 @@ test('chat flood is limited', async () => {
   assert.equal(a.events.filter((e) => e.type === 'chat').length, 8);
   a.client.close();
   await server.close();
+});
+
+test('file attachments stream, stay in the shared folder, and can only be deleted by their sender', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), `tailtalk-files-${process.pid}-`));
+  const sharedDir = path.join(root, 'shared');
+  const source = path.join(root, 'photo.jpg');
+  const downloaded = path.join(root, 'downloaded.jpg');
+  const contents = Buffer.from('small image payload');
+  fs.writeFileSync(source, contents);
+  const server = await startServer({ host: '127.0.0.1', port: 0, sharedDir });
+  const sender = user(server.port, 'sender');
+  const recipient = user(server.port, 'recipient');
+  try {
+    await sender.next((e) => e.type === 'welcome');
+    await recipient.next((e) => e.type === 'welcome');
+    const uploaded = await sender.client.uploadFile(source, 'gaming');
+    const attachment = await recipient.next((e) => e.type === 'chat' && e.channel === 'gaming' && e.message.file);
+    assert.equal(uploaded.id, attachment.message.file.id);
+    assert.equal(attachment.message.file.name, 'photo.jpg');
+    assert.equal(fs.readFileSync(path.join(sharedDir, `.tailtalk-${uploaded.id}`)).compare(contents), 0);
+
+    await recipient.client.send({ type: 'delete', channel: 'gaming', id: attachment.message.id });
+    await recipient.client.downloadFile(uploaded.id, downloaded);
+    assert.equal(fs.readFileSync(downloaded).compare(contents), 0);
+    assert.ok(fs.existsSync(path.join(sharedDir, `.tailtalk-${uploaded.id}`)));
+
+    await sender.client.send({ type: 'delete', channel: 'gaming', id: attachment.message.id });
+    await recipient.next((e) => e.type === 'delete' && e.id === attachment.message.id);
+    for (let i = 0; i < 20 && fs.existsSync(path.join(sharedDir, `.tailtalk-${uploaded.id}`)); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(!fs.existsSync(path.join(sharedDir, `.tailtalk-${uploaded.id}`)));
+  } finally {
+    sender.client.close();
+    recipient.client.close();
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('only Tailscale ICE candidates pass, in both forms', () => {

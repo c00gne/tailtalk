@@ -41,6 +41,8 @@
       </div>
       <div id="voicePanel" hidden>
         <div><strong>Voice connected</strong><div class="dim" id="voiceStatus"></div></div>
+        <button id="shareScreen" title="Share a screen or window">▣ Share screen</button>
+        <button id="stopShare" hidden>Stop sharing</button>
         <button id="hangup" title="Leave voice">Leave</button>
       </div>
       <footer id="userPanel">
@@ -54,9 +56,10 @@
 
     <section id="chat">
       <header id="channelName"></header>
+      <div id="streams" class="streams" hidden></div>
       <div id="messages" class="scroll"></div>
       <div id="chatNotice" role="status"></div>
-      <form id="composer"><button type="button" id="attachBtn" title="Send a photo or file">＋</button><input id="filePicker" type="file" hidden><input id="message" maxlength="2000" autocomplete="off" placeholder="Write a message…"></form>
+      <form id="composer"><button type="button" id="attachBtn" title="Send a photo or file">＋</button><input id="message" maxlength="2000" autocomplete="off" placeholder="Write a message…"></form>
     </section>
 
     <aside id="members" class="scroll"></aside>
@@ -86,6 +89,14 @@
     <p class="dim">Click a box and press the keys. Backspace clears it, Esc cancels.</p>
     <p id="hotkeyError" role="alert"></p>
     <button id="closeSettings" class="primary">Done</button>
+  </dialog>
+
+  <dialog id="screenPicker" aria-labelledby="screenPickerTitle">
+    <h2 id="screenPickerTitle">Share a screen or window</h2>
+    <p class="dim">Choose what people in your current voice channel can see. Audio is not shared.</p>
+    <div id="screenSources" class="screenSources"></div>
+    <p id="screenError" role="alert"></p>
+    <div class="row between"><button id="cancelScreen">Cancel</button><button id="startScreen" class="primary" disabled>Share screen</button></div>
   </dialog>
 
 

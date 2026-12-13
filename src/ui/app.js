@@ -25,6 +25,8 @@ let wantedVoice = null;  // rejoin this after a reconnect
 let target = null;       // host address, while we want to stay connected
 let password = '';       // kept in memory only, for reconnecting
 let retryTimer = null;
+let screenStream = null;
+let selectedScreenId = null;
 
 const peers = new Map(); // user id -> { pc, key, audio, analyser, queue, candidates }
 const speaking = new Set();
@@ -49,6 +51,7 @@ async function join(host) {
 function lost(reason) {
   const wasIn = me !== null || retryTimer !== null;
   me = null;
+  stopScreenShare();
   closePeers();
   if (!target) return;
   const message = String(reason).replace(/^Error invoking remote method '\w+': (Error: )?/, '');
@@ -166,6 +169,7 @@ async function joinVoice(name) {
 
 function leaveVoice() {
   wantedVoice = null;
+  stopScreenShare();
   if (me) api.send({ type: 'voice', channel: null });
   closePeers();
   audio?.stream.getTracks().forEach((t) => t.stop());
@@ -181,6 +185,8 @@ function closePeer(id) {
   peer.pc.close();
   peer.audio.srcObject = null;
   peer.source?.disconnect();
+  peer.videoTile?.remove();
+  if (!$('streams').childElementCount) $('streams').hidden = true;
   peers.delete(id);
   speaking.delete(id);
 }
@@ -209,14 +215,34 @@ function createPeer(id, { key, offer }) {
   const pc = new RTCPeerConnection({ iceServers: [] }); // no STUN/TURN: Tailscale handles NAT
   const player = new Audio();
   player.autoplay = true;
-  const peer = { pc, key, audio: player, queue: Promise.resolve(), candidates: [] };
+  const videoSender = pc.addTransceiver('video', { direction: 'sendrecv' }).sender;
+  const peer = { pc, key, offer, audio: player, videoSender, queue: Promise.resolve(), candidates: [] };
   peers.set(id, peer);
   pc.addTrack(audio.track, new MediaStream([audio.track]));
+  if (screenStream) videoSender.replaceTrack(screenStream.getVideoTracks()[0]).catch(console.error);
 
   pc.onicecandidate = ({ candidate }) => {
     if (candidate && routeOk(candidate.candidate)) signal(id, key, { candidate: candidate.toJSON() });
   };
   pc.ontrack = ({ track }) => {
+    if (track.kind === 'video') {
+      const tile = el('article', 'streamTile');
+      const name = users.find((u) => u.id === id)?.name || 'Tailtalk member';
+      tile.append(el('h3', '', `${name} is sharing`));
+      const video = el('video');
+      video.autoplay = true;
+      video.playsInline = true;
+      video.muted = true;
+      video.srcObject = new MediaStream([track]);
+      tile.append(video);
+      peer.videoTile = tile;
+      $('streams').hidden = false;
+      $('streams').append(tile);
+      track.onmute = () => tile.classList.add('streamPaused');
+      track.onunmute = () => tile.classList.remove('streamPaused');
+      track.onended = () => { tile.remove(); if (!$('streams').childElementCount) $('streams').hidden = true; };
+      return;
+    }
     const stream = new MediaStream([track]);
     player.srcObject = stream;
     player.muted = deafened;
@@ -231,6 +257,76 @@ function createPeer(id, { key, offer }) {
     renderVoiceStatus();
   };
   if (offer) sendOffer(peer, id, false);
+}
+
+async function stopScreenShare() {
+  const stream = screenStream;
+  screenStream = null;
+  selectedScreenId = null;
+  api.disarmScreenSource?.().catch(() => {});
+  if (stream) {
+    await Promise.allSettled([...peers.values()].map((peer) => peer.videoSender.replaceTrack(null)));
+    stream.getTracks().forEach((track) => track.stop());
+  }
+  if ($('shareScreen')) $('shareScreen').hidden = false;
+  if ($('stopShare')) $('stopShare').hidden = true;
+  if ($('voiceStatus') && wantedVoice) $('voiceStatus').textContent = `${wantedVoice} · screen sharing stopped`;
+}
+
+async function openScreenPicker() {
+  if (!audio || !me) return $('chatNotice').textContent = 'Join a voice channel before sharing your screen.';
+  $('chatNotice').textContent = '';
+  $('screenError').textContent = '';
+  $('screenSources').replaceChildren();
+  $('startScreen').disabled = true;
+  selectedScreenId = null;
+  try {
+    const sources = await api.screenSources();
+    if (!sources.length) throw new Error('No screens or windows are available.');
+    for (const source of sources) {
+      const button = el('button', 'screenSource');
+      button.type = 'button';
+      const image = el('img');
+      image.src = source.thumbnail;
+      image.alt = '';
+      button.append(image, el('span', '', source.name));
+      button.onclick = async () => {
+        try {
+          await api.armScreenSource(source.id);
+          selectedScreenId = source.id;
+          document.querySelectorAll('.screenSource').forEach((node) => node.classList.toggle('selected', node === button));
+          $('startScreen').disabled = false;
+          $('screenError').textContent = '';
+        } catch (err) { $('screenError').textContent = err.message; }
+      };
+      $('screenSources').append(button);
+    }
+    $('screenPicker').showModal();
+  } catch (err) { $('screenError').textContent = err.message; $('screenPicker').showModal(); }
+}
+
+function beginScreenCapture() {
+  if (!selectedScreenId) return;
+  // Call synchronously from the click so Chromium keeps the user's display-capture gesture.
+  const capture = navigator.mediaDevices.getDisplayMedia({
+    video: { frameRate: { ideal: 20, max: 30 }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+    audio: false,
+  });
+  $('screenPicker').close();
+  capture.then(async (stream) => {
+    screenStream = stream;
+    selectedScreenId = null;
+    const track = stream.getVideoTracks()[0];
+    const senders = [...peers.values()].map((peer) => peer.videoSender);
+    await Promise.allSettled(senders.map((sender) => sender.replaceTrack(track)));
+    $('shareScreen').hidden = true;
+    $('stopShare').hidden = false;
+    if (wantedVoice) $('voiceStatus').textContent = `${wantedVoice} · sharing screen`;
+    track.onended = () => stopScreenShare();
+  }).catch((err) => {
+    api.disarmScreenSource();
+    $('chatNotice').textContent = err.name === 'NotAllowedError' ? 'Screen sharing was cancelled.' : `Could not share the screen: ${err.message}`;
+  });
 }
 
 const signal = (to, key, data) => api.send({ type: 'signal', to, payload: { key, ...data } });
@@ -408,6 +504,22 @@ function addMessage(m) {
       catch (err) { $('chatNotice').textContent = err.message; }
     };
     body.append(button);
+    if (/^image\/(?:png|jpeg|gif|webp|bmp|avif)$/i.test(m.file.type) && m.file.size <= 8 * 1024 * 1024) {
+      const preview = el('button', 'previewBtn', 'Preview photo');
+      preview.type = 'button';
+      preview.onclick = async () => {
+        preview.disabled = true;
+        try {
+          const base64 = await api.previewFile({ id: m.file.id, type: m.file.type, size: m.file.size });
+          if (!base64) throw new Error('Photo preview is unavailable.');
+          const image = el('img', 'photoPreview');
+          image.src = `data:${m.file.type};base64,${base64}`;
+          image.alt = m.file.name;
+          preview.replaceWith(image);
+        } catch (err) { preview.disabled = false; preview.textContent = err.message; }
+      };
+      body.append(preview);
+    }
   }
   if (m.authorId === me) {
     const remove = el('button', 'deleteMessage', 'Delete');
@@ -529,18 +641,28 @@ $('composer').onsubmit = (e) => {
   api.send({ type: 'chat', channel, text });
   $('message').value = '';
 };
-$('attachBtn').onclick = () => $('filePicker').click();
-$('filePicker').onchange = async () => {
-  const file = $('filePicker').files[0];
-  if (!file) return;
-  if (file.size > 100 * 1024 * 1024) { $('chatNotice').textContent = 'Choose a file smaller than 100 MB'; $('filePicker').value = ''; return; }
+$('attachBtn').onclick = async () => {
+  if (!me) return $('chatNotice').textContent = 'Join a server before sending files.';
   $('chatNotice').textContent = 'Sending file…';
   try {
-    await api.uploadFile({ name: file.name, type: file.type, channel, data: await file.arrayBuffer() });
+    await api.uploadFile({ channel });
     $('chatNotice').textContent = '';
   } catch (err) { $('chatNotice').textContent = err.message; }
-  $('filePicker').value = '';
 };
+$('shareScreen').onclick = openScreenPicker;
+$('stopShare').onclick = stopScreenShare;
+$('startScreen').onclick = beginScreenCapture;
+$('cancelScreen').onclick = () => {
+  selectedScreenId = null;
+  api.disarmScreenSource();
+  $('screenPicker').close();
+};
+$('screenPicker').addEventListener('cancel', (event) => {
+  event.preventDefault();
+  selectedScreenId = null;
+  api.disarmScreenSource();
+  $('screenPicker').close();
+});
 $('muteBtn').onclick = () => toggle('mute');
 $('deafenBtn').onclick = () => toggle('deafen');
 $('hangup').onclick = leaveVoice;

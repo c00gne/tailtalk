@@ -1,5 +1,14 @@
 // Connection from this app to a host. Runs in the main process, not the web page.
 const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { Transform } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
+
+const MAX_FILE_BYTES = 100 * 1024 * 1024;
+const PREVIEW_BYTES = 8 * 1024 * 1024;
+const MIME_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp', '.avif': 'image/avif' };
 
 const HEADERS = { 'x-tailtalk-client': '1' };
 
@@ -52,46 +61,91 @@ function connect({ ip, port, name, password = '', onEvent, onClose }) {
     out.end(body);
   });
 
-  const upload = (file) => new Promise((resolve, reject) => {
-    if (!token || closed) return reject(new Error('Not connected to a server'));
-    const body = Buffer.from(file.data);
-    const out = http.request({ host: ip, port, path: '/upload', method: 'POST', timeout: 30000,
-      headers: { ...HEADERS, 'x-token': token, 'x-file-name': encodeURIComponent(file.name),
-        'x-file-type': file.type || 'application/octet-stream', 'x-channel': file.channel,
-        'content-length': body.length } }, (res) => {
-      let response = '';
-      res.setEncoding('utf8');
-      res.on('data', (c) => { response += c; });
-      res.on('end', () => {
-        if (res.statusCode !== 201) return reject(new Error(`Upload failed (${res.statusCode})`));
-        try { resolve(JSON.parse(response)); } catch { reject(new Error('Host returned an invalid upload response')); }
+  const uploadFile = async (filePath, channel) => {
+    if (!token || closed) throw new Error('Not connected to a server');
+    const stat = await fs.promises.stat(filePath);
+    if (!stat.isFile() || !stat.size || stat.size > MAX_FILE_BYTES) throw new Error('Choose a file smaller than 100 MB');
+    const name = path.basename(filePath);
+    const type = MIME_TYPES[path.extname(name).toLowerCase()] || 'application/octet-stream';
+    return new Promise((resolve, reject) => {
+      if (!token || closed) return reject(new Error('Not connected to a server'));
+      const out = http.request({ host: ip, port, path: '/upload', method: 'POST', timeout: 120000,
+        headers: { ...HEADERS, 'x-token': token, 'x-file-name': encodeURIComponent(name),
+          'x-file-type': type, 'x-channel': channel, 'content-length': stat.size } }, (res) => {
+        let response = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { response += c; });
+        res.on('end', () => {
+          if (res.statusCode !== 201) return reject(new Error(`Upload failed (${res.statusCode})`));
+          try { resolve(JSON.parse(response)); } catch { reject(new Error('Host returned an invalid upload response')); }
+        });
       });
+      const input = fs.createReadStream(filePath);
+      out.on('timeout', () => out.destroy(new Error('Upload timed out')));
+      out.on('error', reject);
+      input.on('error', (err) => out.destroy(err));
+      input.pipe(out);
     });
-    out.on('timeout', () => out.destroy(new Error('Upload timed out')));
-    out.on('error', reject);
-    out.end(body);
-  });
+  };
 
-  const downloadFile = (id) => new Promise((resolve, reject) => {
+  const requestDownload = (id) => new Promise((resolve, reject) => {
     if (!token || closed) return reject(new Error('Not connected to a server'));
     const out = http.get({ host: ip, port, path: `/download/${encodeURIComponent(id)}`, timeout: 30000, agent: false,
       headers: { ...HEADERS, 'x-token': token } }, (res) => {
       if (res.statusCode !== 200) { res.resume(); return reject(new Error(`Download failed (${res.statusCode})`)); }
-      const chunks = [];
-      let size = 0;
-      res.on('data', (chunk) => { size += chunk.length; if (size > 100 * 1024 * 1024) out.destroy(new Error('File is too large')); else chunks.push(chunk); });
-      res.on('end', () => resolve(Buffer.concat(chunks)));
-      res.on('error', reject);
+      resolve(res);
     });
     out.on('timeout', () => out.destroy(new Error('Download timed out')));
     out.on('error', reject);
   });
 
+  const downloadFile = async (id, destination) => {
+    const res = await requestDownload(id);
+    const expected = Number(res.headers['content-length']);
+    if (!Number.isSafeInteger(expected) || expected < 1 || expected > MAX_FILE_BYTES) {
+      res.destroy();
+      throw new Error('File is larger than 100 MB or has an invalid size');
+    }
+    const temporary = path.join(path.dirname(destination), `.${path.basename(destination)}.${crypto.randomUUID()}.part`);
+    let received = 0;
+    const cap = new Transform({ transform(chunk, _encoding, done) {
+      received += chunk.length;
+      done(received > MAX_FILE_BYTES ? new Error('File is larger than 100 MB') : null, chunk);
+    } });
+    try {
+      await pipeline(res, cap, fs.createWriteStream(temporary, { flags: 'wx' }));
+      if (received !== expected) throw new Error('Download ended before the complete file arrived');
+      await fs.promises.rename(temporary, destination);
+    } catch (err) {
+      await fs.promises.rm(temporary, { force: true }).catch(() => {});
+      throw err;
+    }
+  };
+
+  const previewFile = async (id) => {
+    const res = await requestDownload(id);
+    const expected = Number(res.headers['content-length']);
+    if (!Number.isSafeInteger(expected) || expected < 1 || expected > PREVIEW_BYTES) {
+      res.destroy();
+      throw new Error('Preview is limited to images smaller than 8 MB');
+    }
+    const chunks = [];
+    let received = 0;
+    for await (const chunk of res) {
+      received += chunk.length;
+      if (received > PREVIEW_BYTES) throw new Error('Preview is limited to images smaller than 8 MB');
+      chunks.push(chunk);
+    }
+    if (received !== expected) throw new Error('Preview download was incomplete');
+    return Buffer.concat(chunks).toString('base64');
+  };
+
   return {
     // Sent one at a time so signalling messages keep their order.
     send(message) { queue = queue.then(() => post(message)); return queue; },
-    upload,
+    uploadFile,
     downloadFile,
+    previewFile,
     close() { closed = true; req.destroy(); },
   };
 }
