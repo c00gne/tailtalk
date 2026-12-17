@@ -122,7 +122,7 @@ handle('setPolicy',async next=>{
   server?.moderate(policy);
   await server?.saveHistory();
 });
-handle('self', async () => ({ ip: await tailscale.selfIP(), user: os.userInfo().username, lowMemory }));
+handle('self', async () => ({ ip: await tailscale.selfIP(), user: os.userInfo().username, lowMemory, software:app.getGPUFeatureStatus().gpu_compositing?.includes("software")||false }));
 
 handle('discover', async () => {
   const self = await tailscale.selfIP();

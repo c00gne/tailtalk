@@ -82,6 +82,23 @@ async function run(){
   await guest.getByText('The lobby is ready. Who’s joining?').waitFor();
   await chat(guest,'I’m in! Let’s try the new map.');
   await page.getByText('I’m in! Let’s try the new map.').waitFor();
+  if(mode==='preview'||mode==='design')await page.evaluate(()=>{
+    document.getElementById('serverName').textContent='Friday Lounge';
+    document.getElementById('serverIcon').textContent='F';
+  });
+  if(mode==='preview'){
+    await page.screenshot({path:'docs/Tailtalk.png'});
+    await page.setViewportSize({width:820,height:520});
+    await page.click('#attachBtn');
+    await wait(250);
+    await page.screenshot({path:'dist/dialog.png'});
+    await page.click('#shareDialog [data-close]');
+    await page.click('#rail .openTheme');
+    await page.getByText('Lagoon',{exact:true}).click();
+    await page.screenshot({path:'dist/theme.png'});
+    assert.deepEqual(errors,[]);
+    return;
+  }
   if(mode==='design'){
     for(const preset of ['Mocha','Paper','Ocean']){
       await page.evaluate(name=>[...document.querySelectorAll('#presets button')].find(b=>b.textContent===name).click(),preset);

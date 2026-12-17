@@ -1,9 +1,13 @@
 const offers=new Map();
 const logins=input=>input.value.split(',').map(s=>s.trim()).filter(Boolean);
-const notice=err=>{$('chatNotice').textContent=err.message||err};
+let toastTimer;
+function notice(err){
+  $('toast').textContent=err.message||err;$('toast').hidden=false;
+  clearTimeout(toastTimer);toastTimer=setTimeout(()=>{$('toast').hidden=true},5000);
+}
 const sizeLabel=size=>size<1024?size+' B':size<1048576?(size/1024).toFixed(1)+' KiB':size<1073741824?(size/1048576).toFixed(1)+' MiB':(size/1073741824).toFixed(2)+' GiB';
 function operation(label,fn){
-  const button=el('button','',label);
+  const button=el('button','',tr(label));
   button.onclick=()=>Promise.resolve().then(fn).catch(notice);
   return button;
 }
@@ -27,7 +31,7 @@ function renderOffers(){
 let dropped=null;
 function openShare(files){
   dropped=files;
-  $('sendPC').textContent=files?'Share selected items':'Choose files';
+  $('sendPC').textContent=files?'Share selected items':tr('Choose files');
   $('sendFolder').hidden=$('sendHost').hidden=!!files;
   $('shareDialog').showModal();
 }

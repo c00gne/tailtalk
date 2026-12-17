@@ -217,7 +217,7 @@ async function joinVoice(name) {
     if(!me)return leaveVoice();
     if(wantedVoice!==name)await stopScreenShare();
     wantedVoice = name;
-    api.send({ type: 'voice', channel: name });
+    if(await api.send({type:'voice',channel:name})!==204){leaveVoice();return notice('Voice access declined')}
     listDevices();
   } catch (err) {
     notice(`Could not open the microphone: ${err.message}`);
@@ -447,9 +447,9 @@ function applyMute() {
   if (audio) audio.track.enabled = !muted;
   for (const peer of peers.values()) peer.audio.muted = deafened;
   $('muteBtn').setAttribute('aria-pressed', muted);
-  $('muteBtn').textContent = muted ? 'Muted' : 'Mute';
+  $('muteBtn').textContent = tr(muted ? 'Muted' : 'Mute');
   $('deafenBtn').setAttribute('aria-pressed', deafened);
-  $('deafenBtn').textContent = deafened ? 'Deaf' : 'Deafen';
+  $('deafenBtn').textContent = tr(deafened ? 'Deaf' : 'Deafen');
   if (me) api.send({ type: 'state', muted, deafened });
 }
 
@@ -459,7 +459,7 @@ function beep(frequency) {
   clearTimeout(soundTimer);
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
-  gain.gain.value = 0.08;
+  gain.gain.value = 0.14*(window.soundVolume??.55);
   osc.frequency.value = frequency;
   osc.connect(gain).connect(ctx.destination);
   osc.start();
@@ -501,7 +501,8 @@ function avatar(name, id) {
 
 function render() {
   $('textChannels').replaceChildren(...textChannels.map((name) => {
-    const button = el('button', `channel${name === channel ? ' active' : ''}`, `# ${name}`);
+    const button = el('button', `channel${name === channel ? ' active' : ''}`, name);
+    button.prepend(icon('hash'));
     button.onclick = () => { channel = name; render(); renderMessages(); };
     return button;
   }));
@@ -510,7 +511,8 @@ function render() {
   // Do not rebuild the list while someone is dragging a volume slider.
   if (!document.activeElement?.matches('.voiceUser input')) {
     $('voiceChannels').replaceChildren(...voiceChannels.flatMap((name) => {
-      const button = el('button', `channel${name === myVoice ? ' active' : ''}`, `🔊 ${name}`);
+      const button = el('button', `channel${name === myVoice ? ' active' : ''}`, name);
+      button.prepend(icon('voice'));
       button.onclick = () => joinVoice(name);
       const rows = users.filter((u) => u.voice === name).map((u) => {
         const row = el('div', 'voiceUser');
@@ -575,14 +577,15 @@ function addMessage(m) {
   }
   body.prepend(head);
   if (m.file) {
-    const button = el('button', 'attachment', `⬇  ${m.file.name} · ${(m.file.size / 1024 / 1024).toFixed(m.file.size < 1024 * 1024 ? 3 : 1)} MB`);
+    const button = el('button', 'attachment', `${m.file.name} · ${(m.file.size / 1024 / 1024).toFixed(m.file.size < 1024 * 1024 ? 3 : 1)} MB`);
+    button.prepend(icon('download'));
     button.onclick = async () => {
       try { await api.downloadFile({ id: m.file.id, name: m.file.name }); }
       catch (err) { $('chatNotice').textContent = err.message; }
     };
     body.append(button);
     if (/^image\/(?:png|jpeg|gif|webp|bmp|avif)$/i.test(m.file.type) && m.file.size <= 8 * 1024 * 1024) {
-      const preview = el('button', 'previewBtn', 'Preview photo');
+      const preview = el('button', 'previewBtn', tr('Preview photo'));
       preview.type = 'button';
       preview.onclick = async () => {
         preview.disabled = true;
@@ -599,7 +602,7 @@ function addMessage(m) {
     }
   }
   if (m.authorId === me || (m.login && m.login===users.find(u=>u.id===me)?.login)) {
-    const remove = el('button', 'deleteMessage', 'Delete');
+    const remove = el('button', 'deleteMessage', tr('Delete'));
     remove.title = 'Delete this message for everyone';
     remove.onclick = () => api.send({ type: 'delete', channel, id: m.id });
     head.append(remove);
@@ -611,7 +614,8 @@ function addMessage(m) {
 function renderMessages() {
   renderOffers();
   $('channelName').textContent = `# ${channel}`;
-  $('message').placeholder = `Message #${channel}`;
+  $('message').placeholder = ({ru:'Написать в',uk:'Написати в',de:'Nachricht an'})[document.documentElement.lang]||'Message';
+  $('message').placeholder+=' #'+channel;
   showRows(history[channel]||[],true);
 }
 
@@ -697,8 +701,9 @@ async function findServers() {
   $('servers').replaceChildren(el('p', 'dim', 'Searching…'));
   const found = await api.discover();
   $('servers').replaceChildren(...(found.length ? found.map((s) => {
-    const button = el('button', '', `${s.locked ? '🔒 ' : ''}${s.server} · ${s.name} · ${s.users} online`);
+    const button = el('button', '', `${s.server} · ${s.name} · ${s.users} online`);
     button.type = 'button';
+    if(s.locked)button.prepend(icon('lock'));
     button.onclick = () => join(s.ip);
     return button;
   }) : [el('p', 'dim', 'None found. Host one, or type an address above.')]));
