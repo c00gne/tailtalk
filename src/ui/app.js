@@ -33,7 +33,34 @@ let deafened = false;
 let wantedVoice = null;  // rejoin this after a reconnect
 let target = null;       // host address, while we want to stay connected
 let password = '';       // kept in memory only, for reconnecting
-let retryTimer = null;
+let retryTimer = null, retryCount=0;
+const pendingMessages=new Map(), requestedPages=new Set();
+let sending=false;
+async function flush(){
+  if(sending||!me)return;
+  sending=true;
+  try{
+    for(const [nonce,msg] of pendingMessages){
+      const code=await api.send(msg);
+      if(code===204){pendingMessages.delete(nonce);continue}
+      if(code===403||code===400){
+        pendingMessages.delete(nonce);
+        $('message').value=msg.text;
+        notice('Message declined. Check your channel permissions.');
+        break;
+      }
+      notice('Message queued · waiting to retry');
+      setTimeout(flush,code===429?5200:2000);
+      break;
+    }
+  }finally{sending=false}
+}
+const showRows=timeline($('messages'),addMessage,before=>{
+  if(me&&!requestedPages.has(before)){
+    requestedPages.add(before);
+    api.send({type:'page',channel,before});
+  }
+});
 let screenStream = null;
 let selectedScreenId = null;
 
@@ -69,11 +96,12 @@ function lost(reason) {
   renderOffers();
   $('serverName').textContent = 'Reconnecting…';
   clearTimeout(retryTimer);
-  retryTimer = setTimeout(() => api.connect({ host: target, name: settings.name, password }).catch((e) => lost(e.message)), 3000);
+  retryTimer = setTimeout(() => api.connect({ host: target, name: settings.name, password }).catch((e) => lost(e.message)), Math.min(30000,1000*2**Math.min(5,retryCount++))+Math.random()*350);
 }
 
 async function leaveServer() {
   target = null;
+  pendingMessages.clear();password='';$('password').value='';
   clearTimeout(retryTimer);
   retryTimer = null;
   leaveVoice();
@@ -91,6 +119,8 @@ const handlers = {
     clearTimeout(retryTimer);
     retryTimer = null;
     ({ id: me, users, history, textChannels, voiceChannels } = e);
+    retryCount=0;
+    requestedPages.clear();
     offers.clear();
     api.getPolicy().then(({hosting})=>{$('access').hidden=!hosting});
     $('login').hidden = true;
@@ -104,16 +134,27 @@ const handlers = {
     if (wantedVoice) api.send({ type: 'voice', channel: wantedVoice });
     render();
     renderMessages();
+    flush();
   },
-  page(e) { history[e.channel]=[...e.messages,...history[e.channel]];if(channel===e.channel)renderMessages(); },
+  page(e) {
+    const current=history[e.channel];
+    const seen=new Set(current.map(m=>m.id));
+    history[e.channel]=[...e.messages.filter(m=>!seen.has(m.id)),...current].slice(-10000);
+    if(channel===e.channel)showRows(history[channel]);
+  },
   users(e) { users = e.users; syncPeers(); render(); },
   chat(e) {
-    history[e.channel].push(e.message);
-    if (e.channel === channel) addMessage(e.message);
+    const rows=history[e.channel];
+    if(rows.some(m=>m.id===e.message.id))return;
+    if(e.message.authorId===me)pendingMessages.delete(e.message.nonce);
+    rows.push(e.message);
+    if(rows.length>10000)rows.shift();
+    if(e.channel===channel)showRows(rows);
+    else document.querySelectorAll('#textChannels button').forEach((b,i)=>{if(textChannels[i]===e.channel)b.classList.add('unread')});
   },
   delete(e) {
     history[e.channel] = (history[e.channel] || []).filter((m) => m.id !== e.id);
-    if (e.channel === channel) renderMessages();
+    if (e.channel === channel) showRows(history[channel]);
   },
   signal(e) {
     const peer = peers.get(e.from);
@@ -144,9 +185,10 @@ async function openMic() {
     source.connect(gate).connect(out);
     gate.connect(analyser);
     gate.port.postMessage(settings.gate);
-    gate.port.onmessage = (e) => { $('level').style.width = `${Math.max(0, e.data + 100)}%`; };
+    gate.port.onmessage = (e) => { if($('settings').open && !document.hidden)$('level').style.width = `${Math.max(0, e.data + 100)}%`; };
     audio = { ctx, stream, source, gate, analyser, track: out.stream.getAudioTracks()[0] };
     audio.track.enabled = !muted;
+    meters();
   } catch (err) {
     ctx.close();
     throw err;
@@ -157,9 +199,9 @@ async function openMic() {
 async function reopenMic() {
   if (!audio) return;
   const current = audio;
-  current.stream.getTracks().forEach((t) => t.stop());
   const stream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
   if (audio !== current) return stream.getTracks().forEach((t) => t.stop());
+  current.stream.getTracks().forEach((t) => t.stop());
   current.source.disconnect();
   current.stream = stream;
   current.source = current.ctx.createMediaStreamSource(stream);
@@ -178,7 +220,7 @@ async function joinVoice(name) {
     api.send({ type: 'voice', channel: name });
     listDevices();
   } catch (err) {
-    alert(`Could not open the microphone: ${err.message}`);
+    notice(`Could not open the microphone: ${err.message}`);
   } finally {
     joining = false;
   }
@@ -192,6 +234,7 @@ function leaveVoice() {
   audio?.stream.getTracks().forEach((t) => t.stop());
   audio?.ctx.close();
   audio = null;
+  meters();
   speaking.clear();
   $('level').style.width = '0';
 }
@@ -253,10 +296,14 @@ function createPeer(id, { key, offer }) {
       video.srcObject = new MediaStream([track]);
       tile.append(video);
       peer.videoTile = tile;
-      $('streams').hidden = false;
+      const visibility=()=>{
+        tile.hidden=track.muted||!video.videoWidth;
+        $('streams').hidden=!$('streams').querySelector('.streamTile:not([hidden])');
+      };
       $('streams').append(tile);
-      track.onmute = () => tile.classList.add('streamPaused');
-      track.onunmute = () => tile.classList.remove('streamPaused');
+      video.controls=true;
+      track.onmute=track.onunmute=video.onresize=visibility;
+      visibility();
       track.onended = () => { tile.remove(); if (!$('streams').childElementCount) $('streams').hidden = true; };
       return;
     }
@@ -375,8 +422,14 @@ async function onSignal(peer, id, { key, description, candidate }) {
   }
 }
 
-setInterval(() => {
-  const data = new Float32Array(1024);
+let meterTimer,speakerNodes=[];
+const data=new Float32Array(1024);
+function meters(){
+  clearInterval(meterTimer);
+  if(audio&&!document.hidden)meterTimer=setInterval(sampleVoice,100);
+}
+document.addEventListener('visibilitychange',meters);
+function sampleVoice(){
   const loud = (analyser) => {
     if (!analyser) return false;
     analyser.getFloatTimeDomainData(data);
@@ -385,8 +438,8 @@ setInterval(() => {
   const check = (id, on) => (on ? speaking.add(id) : speaking.delete(id));
   if (audio && me) check(me, !muted && loud(audio.analyser));
   for (const [id, peer] of peers) check(id, loud(peer.analyser));
-  document.querySelectorAll('[data-speaker]').forEach((n) => n.classList.toggle('speaking', speaking.has(n.dataset.speaker)));
-}, 100);
+  speakerNodes.forEach((n) => n.classList.toggle('speaking', speaking.has(n.dataset.speaker)));
+}
 
 // ---------- mute / deafen ----------
 
@@ -400,8 +453,10 @@ function applyMute() {
   if (me) api.send({ type: 'state', muted, deafened });
 }
 
+let soundContext,soundTimer;
 function beep(frequency) {
-  const ctx = new AudioContext();
+  const ctx = soundContext??=new AudioContext();
+  clearTimeout(soundTimer);
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
   gain.gain.value = 0.08;
@@ -409,7 +464,7 @@ function beep(frequency) {
   osc.connect(gain).connect(ctx.destination);
   osc.start();
   osc.stop(ctx.currentTime + 0.09);
-  osc.onended = () => ctx.close();
+  soundTimer=setTimeout(()=>{ctx.close();soundContext=null},4000);
 }
 
 let mutedBeforeDeafen = false;
@@ -486,6 +541,7 @@ function render() {
     row.append(avatar(u.name), label);
     return row;
   }));
+  speakerNodes=document.querySelectorAll('[data-speaker]');
   $('voicePanel').hidden = !myVoice;
   renderVoiceStatus();
 }
@@ -549,16 +605,14 @@ function addMessage(m) {
     head.append(remove);
   }
   row.append(avatar(m.name), body);
-  $('messages').append(row);
-  $('messages').scrollTop = $('messages').scrollHeight;
+  return row;
 }
 
 function renderMessages() {
   renderOffers();
   $('channelName').textContent = `# ${channel}`;
   $('message').placeholder = `Message #${channel}`;
-  $('messages').replaceChildren();
-  (history[channel] || []).forEach(addMessage);
+  showRows(history[channel]||[],true);
 }
 
 // ---------- settings ----------
@@ -616,9 +670,9 @@ for (const [id, setting] of [['keyMute', 'keyMute'], ['keyDeafen', 'keyDeafen']]
 
 for (const id of ['ns', 'echo', 'agc']) {
   $(id).checked = settings[id];
-  $(id).onchange = () => { settings[id] = $(id).checked; persist(); reopenMic().catch((e) => alert(e.message)); };
+  $(id).onchange = () => { settings[id] = $(id).checked; persist(); reopenMic().catch((e) => notice(e.message)); };
 }
-$('mic').onchange = () => { settings.mic = $('mic').value; persist(); reopenMic().catch((e) => alert(e.message)); };
+$('mic').onchange = () => { settings.mic = $('mic').value; persist(); reopenMic().catch((e) => notice(e.message)); };
 $('speaker').onchange = () => {
   settings.speaker = $('speaker').value;
   persist();
@@ -660,7 +714,10 @@ $('composer').onsubmit = (e) => {
   e.preventDefault();
   const text = $('message').value.trim();
   if (!text || !me) return;
-  api.send({ type: 'chat', channel, text });
+  if(pendingMessages.size>=32)return notice('Waiting for earlier messages');
+  const nonce=crypto.randomUUID();
+  pendingMessages.set(nonce,{type:'chat',channel,text,nonce});
+  flush();
   $('message').value = '';
 };
 $('sendHost').onclick = async () => {

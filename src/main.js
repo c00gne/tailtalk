@@ -22,7 +22,7 @@ if(fs.existsSync(policyFile)){
 }
 const noArg=v=>v===undefined;
 const validators={
-  self:noArg, discover:noArg, disconnect:noArg, shareFolder:noArg, getShareFolder:noArg, screenSources:noArg,disarmScreenSource:noArg,
+  diagnostics:noArg,self:noArg, discover:noArg, disconnect:noArg, shareFolder:noArg, getShareFolder:noArg, screenSources:noArg,disarmScreenSource:noArg,
   armScreenSource:v=>P.str(v,128), lowMemory:v=>typeof v==='boolean',host:v=>P.str(v,100,0),
   connect:v=>P.keys(v,['host','name','password'])&&P.str(v.host,255)&&P.str(v.name,32)&&P.str(v.password,100,0),
   uploadFile:v=>P.keys(v,['channel'])&&P.channel(v.channel),
@@ -45,6 +45,7 @@ const lowMemory = fs.existsSync(LOW_MEMORY_FLAG);
 if (lowMemory) app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('js-flags', '--max-old-space-size=192');
 
+const health=require('./diagnostics').diagnostics(app.getPath('userData'));
 let win = null;
 let server = null;
 let client = null;
@@ -88,6 +89,9 @@ function createWindow() {
     if (/^https?:\/\//i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
+  health.record('start');
+  win.webContents.on('render-process-gone',()=>health.record('renderer-exit'));
+  win.on('unresponsive',()=>health.record('unresponsive'));
   win.loadURL('app://tailtalk/index.html');
 }
 
@@ -104,6 +108,10 @@ function disconnect() {
   client = null;
 }
 
+handle('diagnostics',async()=>{
+  const result=await dialog.showSaveDialog(win,{defaultPath:'tailtalk-diagnostics.json'});
+  if(!result.canceled)await health.save(result.filePath,app.getVersion());
+});
 handle('getPolicy',()=>({policy,hosting:!!server}));
 handle('kick',id=>server?.moderate(policy,id));
 handle('setPolicy',async next=>{
@@ -112,6 +120,7 @@ handle('setPolicy',async next=>{
   await fs.promises.rename(policyFile+'.tmp',policyFile);
   policy=next;
   server?.moderate(policy);
+  await server?.saveHistory();
 });
 handle('self', async () => ({ ip: await tailscale.selfIP(), user: os.userInfo().username, lowMemory }));
 
@@ -132,6 +141,7 @@ handle('host', async (password) => {
   // Listen on the Tailscale address only, never on the LAN or the internet.
   await server?.close();
   server = null;
+  health.record('host');
   server = await startServer({
     password: String(password || ''), identify: tailscale.whois,
     host: ip, port: PORT, name: `${os.hostname()}'s server`,
@@ -151,10 +161,11 @@ handle('connect', async ({ host, name, password }) => {
     ip, port: PORT, name: String(name), password: String(password || ''),
     onEvent: event=>{
       if(current!==client)return;
+      if(event.type==='welcome')health.record('connected');
       sharing.event(event).catch(()=>transfer({type:'error',error:'Transfer interrupted or declined'}));
       if(!['ask','grant','offer','revoke','relay'].includes(event.type))toUI('event',event);
     },
-    onClose: (reason) => { if(current!==client)return;sharing.offline();client = null; toUI('closed', reason); },
+    onClose: (reason) => { if(current!==client)return;health.record('lost');sharing.offline();client = null; toUI('closed', reason); },
   });
 });
 

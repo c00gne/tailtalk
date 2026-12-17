@@ -40,6 +40,21 @@ async function chat(page, text) {
 async function run(){
   const page=await open(0);
   const mode=process.argv[2];
+  if(mode==='leaks'){
+    const cdp=await page.context().newCDPSession(page);
+    const heap=async()=>{
+      await cdp.send('HeapProfiler.collectGarbage');
+      return (await cdp.send('Runtime.getHeapUsage')).usedSize;
+    };
+    const cycle=()=>page.evaluate(async()=>{await openMic();leaveVoice()});
+    await cycle();await wait(300);
+    console.log('Warm live heap',await heap());
+    for(let i=0;i<100;i++)await cycle();
+    await wait(1000);
+    console.log('Live heap after 100 microphone cycles',await heap());
+    assert(await page.evaluate(()=>!audio&&peers.size===0));
+    return;
+  }
   if(mode==='bench'){
     await metrics('idle');
     console.log('Render 5000 ms',await page.evaluate(()=>{

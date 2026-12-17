@@ -328,6 +328,7 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
     server.once('error', (err) => { clearInterval(heartbeat); reject(err); });
     server.listen(port, host, () => resolve({
       port: server.address().port,
+      saveHistory(){save();return saving},
       moderate(next,kick){
         policy=next;
         for(const u of users.values()) if(denied(u)||u.id===kick||(u.voice&&!canWrite(u,u.voice))) u.res.destroy();
