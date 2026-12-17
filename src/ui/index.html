@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; frame-src 'none'; form-action 'none'; connect-src 'self'; media-src 'self' data:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'">
   <title>Tailtalk</title>
   <link rel="stylesheet" href="style.css">
 </head>
@@ -128,6 +128,7 @@
   </aside>
 
   <script src="ice.js"></script>
+  <script src="theme-safe.js"></script>
   <script src="theme.js"></script>
   <script src="app.js"></script>
 </body>

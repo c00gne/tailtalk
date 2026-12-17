@@ -19,7 +19,7 @@ contextBridge.exposeInMainWorld('api', {
   armScreenSource: call('armScreenSource'),
   disarmScreenSource: call('disarmScreenSource'),
   hotkeys: call('hotkeys'),
-  send: (message) => ipcRenderer.send('send', message),
+  send: call('send'),getPolicy:call('getPolicy'),setPolicy:call('setPolicy'),kick:call('kick'),
   onEvent: listen('event'),
   onClosed: listen('closed'),
   onHotkey: listen('hotkey'),

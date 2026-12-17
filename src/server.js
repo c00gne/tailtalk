@@ -3,12 +3,11 @@
 // Voice audio never passes through here; it goes directly between peers.
 const http = require('node:http');
 const fs = require('node:fs');
-const net = require('node:net');
 const crypto = require('node:crypto');
 const path = require('node:path');
 
-const TEXT_CHANNELS = ['general', 'gaming', 'links'];
-const VOICE_CHANNELS = ['Lounge', 'Gaming', 'AFK'];
+const P = require('./protocol');
+const {textChannels:TEXT_CHANNELS,voiceChannels:VOICE_CHANNELS,allowed} = P;
 const HISTORY_LIMIT = 200;
 const MAX_USERS = 32;
 const MAX_BACKLOG = 8 * 1024 * 1024; // drop clients that stop reading, instead of buffering forever
@@ -16,9 +15,15 @@ const MAX_BACKLOG = 8 * 1024 * 1024; // drop clients that stop reading, instead 
 // Fixed-window counter: returns false once `key` was seen more than `max` times per window.
 function limiter(max, windowMs) {
   const seen = new Map();
+  let nextSweep = 0;
   return {
     hit(key) {
       const now = Date.now();
+      if(now>=nextSweep){
+        nextSweep=now+windowMs;
+        for(const [k,v] of seen) if(now-v.start>windowMs) seen.delete(k);
+      }
+      if(seen.size>=4096 && !seen.has(key)) return false;
       let entry = seen.get(key);
       if (!entry || now - entry.start > windowMs) seen.set(key, entry = { start: now, n: 0 });
       return ++entry.n <= max;
@@ -34,24 +39,14 @@ const digest = (v) => crypto.createHash('sha256').update(v).digest();
 const MAX_HISTORY_BYTES = 16 * 1024 * 1024;
 const MAX_FILE_BYTES = 100 * 1024 * 1024;
 const MAX_SHARED_BYTES = 1024 * 1024 * 1024;
-const validMessage = (m) => typeof m?.name === 'string' && m.name.length <= 32
-  && typeof m.text === 'string' && m.text.length <= 2000 && Number.isFinite(m.at);
-
 const clean = (v, max) => String(v ?? '').trim().slice(0, max);
 
-// Keep web pages out. A page cannot add a custom header to a navigation, image or frame
-// request, and a cross-origin fetch with one needs a preflight, which we reject.
-// (Origin alone is not enough: plain navigations are sent without it.)
-// The Host check blocks DNS-rebinding pages.
-function allowed(req) {
-  if (req.method !== 'GET' && req.method !== 'POST') return false;
-  if (req.headers['x-tailtalk-client'] !== '1') return false;
-  if (req.headers.origin || req.headers['sec-fetch-site']) return false;
-  const host = (req.headers.host || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
-  return net.isIP(host) !== 0 || host.endsWith('.ts.net') || !host.includes('.');
-}
-
-function startServer({ host, port, name = 'Tailtalk server', historyFile, sharedDir, password = '', identify = async () => null }) {
+function startServer({ host, port, name = 'Tailtalk server', historyFile, sharedDir, password = '', identify = async () => null, policy={}, codec }) {
+  if(!P.isTailscaleIP(host) && host!=='127.0.0.1') throw Error('Invalid bind address');
+  const joins=limiter(24,60000), changes=limiter(15,5000), pages=limiter(16,5000);
+  const denied = u => u.ip!==host && (policy.banned?.includes(u.login) || (policy.allow?.length && !policy.allow.includes(u.login)));
+  const canWrite = (u,c)=> u.ip===host || !policy.channels?.[c]?.length || policy.channels[c].includes(u.login);
+  let sequence=0;
   const wrongPassword = limiter(5, 60000);
   const posts = limiter(600, 10000);
   const chats = limiter(8, 5000);
@@ -77,24 +72,34 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
   if (historyFile) {
     try {
       if (fs.statSync(historyFile).size > MAX_HISTORY_BYTES) throw new Error('history file too large');
-      const saved = JSON.parse(fs.readFileSync(historyFile, 'utf8'));
+      const raw=fs.readFileSync(historyFile);
+      const decoded=raw.subarray(0,4).toString()==='TT2!' ? codec?.decrypt(raw.subarray(4)) : raw.toString();
+      if(typeof decoded!=='string') throw Error('History is locked');
+      const saved = JSON.parse(decoded);
       for (const c of TEXT_CHANNELS) {
-        if (Array.isArray(saved?.[c])) history[c] = saved[c].filter(validMessage).slice(-HISTORY_LIMIT);
+        if (Array.isArray(saved?.[c])) history[c] = saved[c].slice(-HISTORY_LIMIT).filter(m=>m && typeof m==='object')
+          .map(m=>({...m,id:m.id??crypto.randomUUID()})).filter(P.message).map(m=>({...m,seq:++sequence}));
       }
-    } catch { /* first run */ }
+     } catch(err) {
+      if(err.code!=='ENOENT'){
+        if(! (err instanceof SyntaxError)) throw err;
+        fs.copyFileSync(historyFile,historyFile+'.damaged-'+Date.now());
+      }
+    }
   }
+  let saving=Promise.resolve();
   const save = () => {
     clearTimeout(saveTimer);
     saveTimer = null;
     if (!historyFile) return;
-    try {
-      // Write a copy, then rename, so a crash cannot leave a half-written file.
-      fs.writeFileSync(`${historyFile}.tmp`, JSON.stringify(history));
-      fs.renameSync(`${historyFile}.tmp`, historyFile);
-    } catch (err) {
-      console.error('Could not save chat history:', err.message);
-    }
+    const snapshot=JSON.stringify(history);
+    saving=saving.then(async()=>{
+      const data=codec?.enabled ? Buffer.concat([Buffer.from('TT2!'),codec.encrypt(snapshot)]) : snapshot;
+      await fs.promises.writeFile(historyFile+'.tmp',data);
+      await fs.promises.rename(historyFile+'.tmp',historyFile);
+    }).catch(err=>console.error('History save failed',err.code));
   };
+  if(codec && historyFile && fs.existsSync(historyFile)) save();
   const removeFile = (message) => {
     const id = message?.file?.id;
     if (!fileDir || !/^[\da-f-]{36}$/i.test(String(id || ''))) return;
@@ -113,10 +118,11 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
   const roster = () => [...users.values()].map(publicUser);
 
   const actions = {
-    chat(user, { channel, text }) {
+    chat(user, { channel, text, nonce }) {
       text = clean(text, 2000);
-      if (!text || !TEXT_CHANNELS.includes(channel) || !chats.hit(user.id)) return;
-      const message = { id: crypto.randomUUID(), authorId: user.id, name: user.name, login: user.login, text, at: Date.now() };
+      if (nonce && history[channel].some(m=>m.nonce===nonce && (m.authorId===user.id || (user.login && user.login===m.login)))) return;
+      if (!chats.hit(user.ip)) return 429;
+      const message = { id: crypto.randomUUID(), authorId: user.id, name: user.name, login: user.login, text, nonce, seq:++sequence, at: Date.now() };
       history[channel].push(message);
       if (history[channel].length > HISTORY_LIMIT) removeFile(history[channel].shift());
       saveTimer ??= setTimeout(save, 1000);
@@ -125,11 +131,14 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
     voice(user, { channel }) {
       const next = VOICE_CHANNELS.includes(channel) ? channel : null;
       if (next === user.voice) return;
+      if(next && !changes.hit(user.ip)) return 429;
       user.voice = next;
       user.voiceSeq = next ? ++voiceSeq : 0; // the newer member sends the WebRTC offer
       broadcast('users', { users: roster() });
     },
     state(user, { muted, deafened }) {
+      if(user.muted===muted && user.deafened===deafened) return;
+      if(!changes.hit(user.ip)) return 429;
       user.muted = !!muted;
       user.deafened = !!deafened;
       broadcast('users', { users: roster() });
@@ -140,9 +149,14 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
         emit(target, 'signal', { from: user.id, payload });
       }
     },
+    page(user,{channel,before}){
+      if(!pages.hit(user.ip)) return 429;
+      const end=Math.max(0,history[channel].findIndex(m=>m.id===before));
+      emit(user,'page',{channel,messages:history[channel].slice(Math.max(0,end-50),end)});
+    },
     delete(user, { channel, id }) {
       if (!TEXT_CHANNELS.includes(channel)) return;
-      const index = history[channel].findIndex((m) => m.id === id && m.authorId === user.id);
+      const index = history[channel].findIndex((m) => m.id === id && (m.authorId === user.id || (user.login && user.login===m.login)));
       if (index < 0) return;
       const [message] = history[channel].splice(index, 1);
       removeFile(message);
@@ -153,7 +167,12 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
 
   const server = http.createServer({ connectionsCheckingInterval: 5000 }, async (req, res) => {
     if (!allowed(req)) return res.writeHead(403).end();
-    const url = new URL(req.url, 'http://x');
+    let url;
+    try {url=new URL(req.url,'http://x')} catch {return res.writeHead(400).end()}
+    const ip=req.socket.remoteAddress;
+    const sessionUser=users.get(req.headers['x-token']);
+    const user=sessionUser?.ip===ip ? sessionUser : null;
+    req.on('error',()=>res.destroy());
 
     if (req.method === 'GET' && url.pathname === '/info') {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -161,15 +180,16 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
     }
 
     if (req.method === 'POST' && url.pathname === '/upload') {
-      const user = users.get(req.headers['x-token']);
       if (!user) return res.writeHead(401).end();
-      if (!uploads.hit(user.id)) return res.writeHead(429).end();
+      if (!uploads.hit(user.ip)) return res.writeHead(429).end();
       const size = Number(req.headers['content-length']);
       if (!fileDir || !Number.isSafeInteger(size) || size < 1 || size > MAX_FILE_BYTES) return res.writeHead(413).end();
       if (usedStorage + size > MAX_SHARED_BYTES) return res.writeHead(507).end();
+      if(activeUploads>=6) return res.writeHead(429).end();
       let requestedName = String(req.headers['x-file-name'] || 'file');
       try { requestedName = decodeURIComponent(requestedName); } catch { /* use the raw, sanitized value */ }
       const name = path.basename(requestedName).replace(/[\x00-\x1f<>:"/\\|?*]/g, '_').slice(0, 180) || 'file';
+      if(!P.safeName(name) || !canWrite(user,req.headers['x-channel']) || !P.channel(req.headers['x-channel'])) return res.writeHead(403).end();
       const requestedType = String(req.headers['x-file-type'] || 'application/octet-stream');
       const type = /^[\w.+-]+\/[\w.+-]+$/.test(requestedType) ? requestedType.slice(0, 120) : 'application/octet-stream';
       const channel = TEXT_CHANNELS.includes(req.headers['x-channel']) ? req.headers['x-channel'] : 'general';
@@ -190,9 +210,9 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
       out.on('error', () => { finishUpload(); releaseSpace(); fs.rm(target, { force: true }, () => {}); if (!res.headersSent) res.writeHead(500).end(); });
       out.on('finish', () => {
         finishUpload();
-        if (received !== size) { releaseSpace(); fs.rm(target, { force: true }, () => {}); return res.writeHead(400).end(); }
+        if (received !== size || users.get(req.headers['x-token'])!==user || !canWrite(user,channel)) { releaseSpace(); fs.rm(target, { force: true }, () => {}); return res.writeHead(400).end(); }
         reserved = false;
-        const message = { id: crypto.randomUUID(), authorId: user.id, name: user.name, login: user.login, text: '', at: Date.now(), file: { id, name, type, size } };
+        const message = { id: crypto.randomUUID(), authorId: user.id, name: user.name, login: user.login, text: '', seq:++sequence, at: Date.now(), file: { id, name, type, size } };
         history[channel].push(message);
         if (history[channel].length > HISTORY_LIMIT) removeFile(history[channel].shift());
         saveTimer ??= setTimeout(save, 1000);
@@ -204,14 +224,14 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
     }
 
     if (req.method === 'GET' && url.pathname.startsWith('/download/')) {
-      const user = users.get(req.headers['x-token']);
       if (!user) return res.writeHead(401).end();
-      if (!downloads.hit(user.id)) return res.writeHead(429).end();
+      if (!downloads.hit(user.ip)) return res.writeHead(429).end();
       const id = url.pathname.slice('/download/'.length);
       if (!/^[\da-f-]{36}$/i.test(id) || !fileDir) return res.writeHead(404).end();
       const file = path.join(fileDir, `.tailtalk-${id}`);
-      fs.stat(file, (err, stat) => {
-        if (err || !stat.isFile() || stat.size > MAX_FILE_BYTES) return res.writeHead(404).end();
+      if(!Object.values(history).some(a=>a.some(m=>m.file?.id===id))) return res.writeHead(404).end();
+      fs.lstat(file, (err, stat) => {
+        if (err || !stat.isFile() || stat.nlink!==1 || stat.size > MAX_FILE_BYTES) return res.writeHead(404).end();
         res.writeHead(200, { 'content-length': stat.size, 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
         const stream = fs.createReadStream(file);
         stream.on('error', () => { if (!res.headersSent) res.writeHead(404).end(); else res.destroy(); });
@@ -221,7 +241,8 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
     }
 
     if (req.method === 'GET' && url.pathname === '/events') {
-      const ip = req.socket.remoteAddress;
+      if(req.headers['x-tailtalk-version']!=='2')return res.writeHead(426).end();
+      if(!joins.hit(ip))return res.writeHead(429).end();
       if (password) {
         if (wrongPassword.blocked(ip)) return res.writeHead(429).end();
         const given = String(req.headers['x-password'] || '');
@@ -233,17 +254,18 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
       // The account Tailscale says this connection belongs to; unlike the nickname it cannot be faked.
       const login = await identify(ip).catch(() => null);
       if (res.destroyed) return;
+      if((login!==null&&!P.login(login)) || denied({ip,login}))return res.writeHead(403).end();
       if (users.size >= MAX_USERS) return res.writeHead(503).end();
       const token = crypto.randomUUID();
       const user = {
         id: crypto.randomUUID(), name: clean(url.searchParams.get('name'), 32) || 'anonymous',
-        login,
+        login, ip,
         voice: null, voiceSeq: 0, muted: false, deafened: false, res,
       };
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
       users.set(token, user);
       emit(user, 'welcome', {
-        id: user.id, token, serverName: name, users: roster(), history,
+        version:2, id: user.id, token, serverName: name, users: roster(), history:Object.fromEntries(TEXT_CHANNELS.map(c=>[c,history[c].slice(-50)])),
         textChannels: TEXT_CHANNELS, voiceChannels: VOICE_CHANNELS,
       });
       broadcast('users', { users: roster() });
@@ -255,9 +277,9 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
     }
 
     if (req.method === 'POST' && url.pathname === '/send') {
-      const user = users.get(req.headers['x-token']);
       if (!user) return res.writeHead(401).end();
-      if (!posts.hit(user.id)) return res.writeHead(429).end();
+      if (!posts.hit(user.ip)) return res.writeHead(429).end();
+      if(!P.n(Number(req.headers['content-length']),65536))return res.writeHead(413).end();
       let body = '';
       req.setEncoding('utf8');
       req.on('data', (chunk) => {
@@ -267,8 +289,10 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
       req.on('end', () => {
         try {
           const msg = JSON.parse(body);
-          if (Object.hasOwn(actions, msg.type)) actions[msg.type](user, msg);
-          res.writeHead(204).end();
+          if(users.get(req.headers['x-token'])!==user)return res.writeHead(401).end();
+          if(!P.action(msg))return res.writeHead(400).end();
+          if(['chat','voice'].includes(msg.type) && msg.channel && !canWrite(user,msg.channel)) return res.writeHead(403).end();
+          res.writeHead(actions[msg.type](user, msg)||204).end();
         } catch {
           res.writeHead(400).end();
         }
@@ -290,11 +314,16 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
     server.once('error', (err) => { clearInterval(heartbeat); reject(err); });
     server.listen(port, host, () => resolve({
       port: server.address().port,
-      close() {
+      moderate(next,kick){
+        policy=next;
+        for(const u of users.values()) if(denied(u)||u.id===kick||(u.voice&&!canWrite(u,u.voice))) u.res.destroy();
+      },
+      async close() {
         clearInterval(heartbeat);
         if (saveTimer) save();
         server.closeAllConnections();
-        return new Promise((done) => server.close(done));
+        await new Promise((done) => server.close(done));
+        await saving;
       },
       setSharedDir(dir) {
         if (activeUploads) throw new Error('An upload is still in progress');

@@ -10,8 +10,17 @@ const DEFAULTS = {
   name: '', address: '', mic: '', speaker: '', ns: true, echo: true, agc: true, gate: -55,
   keyMute: 'CommandOrControl+Shift+M', keyDeafen: 'CommandOrControl+Shift+D', volumes: {},
 };
-const settings = { ...DEFAULTS, ...JSON.parse(localStorage.getItem('settings') || '{}') };
-const persist = () => localStorage.setItem('settings', JSON.stringify(settings));
+const settings={...DEFAULTS,volumes:{}};
+try{
+  const saved=JSON.parse(localStorage.getItem('settings')||'{}');
+  for(const [k,v] of Object.entries(DEFAULTS)){
+    if(k!=='volumes' && typeof saved?.[k]===typeof v && (typeof v!=='string'||saved[k].length<512))settings[k]=saved[k];
+  }
+  settings.gate=Math.min(-20,Math.max(-100,settings.gate));
+  settings.volumes=Object.fromEntries(Object.entries(saved?.volumes||{}).filter(([,v])=>Number.isFinite(v)&&v>=0&&v<=1).slice(-128));
+}catch { console.warn('Using default preferences'); }
+function persist(){try{localStorage.setItem('settings',JSON.stringify(settings))}catch{ $('chatNotice').textContent='Settings storage full'; }}
+let captureEpoch=0;
 
 let me = null;           // my user id; null while not connected
 let users = [];
@@ -91,6 +100,7 @@ const handlers = {
     render();
     renderMessages();
   },
+  page(e) { history[e.channel]=[...e.messages,...history[e.channel]];if(channel===e.channel)renderMessages(); },
   users(e) { users = e.users; syncPeers(); render(); },
   chat(e) {
     history[e.channel].push(e.message);
@@ -157,6 +167,8 @@ async function joinVoice(name) {
   joining = true;
   try {
     if (!audio) await openMic();
+    if(!me)return leaveVoice();
+    if(wantedVoice!==name)await stopScreenShare();
     wantedVoice = name;
     api.send({ type: 'voice', channel: name });
     listDevices();
@@ -247,7 +259,7 @@ function createPeer(id, { key, offer }) {
     player.srcObject = stream;
     player.muted = deafened;
     player.volume = settings.volumes[users.find((u) => u.id === id)?.name] ?? 1;
-    if (settings.speaker) player.setSinkId?.(settings.speaker).catch(() => {});
+    if (settings.speaker) player.setSinkId?.(settings.speaker).catch(console.warn);
     peer.source = audio.ctx.createMediaStreamSource(stream);
     peer.analyser = audio.ctx.createAnalyser();
     peer.source.connect(peer.analyser);
@@ -260,10 +272,12 @@ function createPeer(id, { key, offer }) {
 }
 
 async function stopScreenShare() {
+  captureEpoch++;
+  $('screenPicker').close();
   const stream = screenStream;
   screenStream = null;
   selectedScreenId = null;
-  api.disarmScreenSource?.().catch(() => {});
+  api.disarmScreenSource?.().catch(console.warn);
   if (stream) {
     await Promise.allSettled([...peers.values()].map((peer) => peer.videoSender.replaceTrack(null)));
     stream.getTracks().forEach((track) => track.stop());
@@ -308,12 +322,14 @@ async function openScreenPicker() {
 function beginScreenCapture() {
   if (!selectedScreenId) return;
   // Call synchronously from the click so Chromium keeps the user's display-capture gesture.
+  const epoch=++captureEpoch;
   const capture = navigator.mediaDevices.getDisplayMedia({
     video: { frameRate: { ideal: 20, max: 30 }, width: { ideal: 1920 }, height: { ideal: 1080 } },
     audio: false,
   });
   $('screenPicker').close();
   capture.then(async (stream) => {
+    if(epoch!==captureEpoch||!me||!wantedVoice)return stream.getTracks().forEach(t=>t.stop());
     screenStream = stream;
     selectedScreenId = null;
     const track = stream.getVideoTracks()[0];
@@ -350,7 +366,7 @@ async function onSignal(peer, id, { key, description, candidate }) {
     }
   } else if (candidate && routeOk(candidate.candidate)) {
     if (pc.remoteDescription) await pc.addIceCandidate(candidate);
-    else peer.candidates.push(candidate);
+    else if(peer.candidates.length<64)peer.candidates.push(candidate);
   }
 }
 
@@ -521,7 +537,7 @@ function addMessage(m) {
       body.append(preview);
     }
   }
-  if (m.authorId === me) {
+  if (m.authorId === me || (m.login && m.login===users.find(u=>u.id===me)?.login)) {
     const remove = el('button', 'deleteMessage', 'Delete');
     remove.title = 'Delete this message for everyone';
     remove.onclick = () => api.send({ type: 'delete', channel, id: m.id });
@@ -600,7 +616,7 @@ $('mic').onchange = () => { settings.mic = $('mic').value; persist(); reopenMic(
 $('speaker').onchange = () => {
   settings.speaker = $('speaker').value;
   persist();
-  for (const peer of peers.values()) peer.audio.setSinkId?.(settings.speaker).catch(() => {});
+  for (const peer of peers.values()) peer.audio.setSinkId?.(settings.speaker).catch(console.warn);
 };
 function showGate() {
   $('gateValue').textContent = settings.gate <= -100 ? 'off' : `${settings.gate} dB`;

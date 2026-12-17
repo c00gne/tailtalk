@@ -45,12 +45,12 @@ async function selfIP() {
   const s = await status();
   if (s && s.BackendState !== 'Running') return null;
   const fromCli = s?.Self?.TailscaleIPs?.find((ip) => net.isIPv4(ip));
-  if (fromCli) return fromCli;
+  if (fromCli && isTailscaleIP(fromCli)) return fromCli;
   // Fallback without the CLI. Prefer an interface that is named like Tailscale.
   const all = Object.entries(os.networkInterfaces())
     .flatMap(([name, list]) => list.map((i) => ({ name, ip: i.address })))
     .filter((i) => net.isIPv4(i.ip) && isTailscaleIP(i.ip));
-  return (all.find((i) => /tailscale/i.test(i.name)) || all[0])?.ip || null;
+  return (all.find((i) => /tailscale/i.test(i.name)))?.ip || null;
 }
 
 async function onlinePeers() {
@@ -58,13 +58,13 @@ async function onlinePeers() {
   return Object.values(s?.Peer || {})
     .filter((p) => p.Online)
     .map((p) => ({ name: p.HostName, ip: p.TailscaleIPs?.find((ip) => net.isIPv4(ip)) }))
-    .filter((p) => p.ip);
+    .filter((p) => p.ip && isTailscaleIP(p.ip)).slice(0,128);
 }
 
 // Turn what the user typed (IP or MagicDNS name) into a Tailscale IP, or throw.
 async function resolveHost(host) {
   const ip = net.isIP(host) ? host : (await dns.lookup(host, { family: 4 })).address;
-  if (!isTailscaleIP(ip) && !process.env.TAILTALK_ALLOW_LOCAL) {
+  if (!isTailscaleIP(ip)) {
     throw new Error(`${host} is not a Tailscale address`);
   }
   return ip;

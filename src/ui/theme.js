@@ -36,7 +36,7 @@
         if (Number.isFinite(Number(value))) out[key] = Math.min(max, Math.max(min, Number(value)));
       } else if (key === 'font') { if (Object.hasOwn(FONTS, value)) out[key] = value; }
       else if (key === 'css') out[key] = String(value).slice(0, 20000);
-      else if (/^#[0-9a-f]{6}$/i.test(value)) out[key] = value;
+      else if (typeof value==='string' && /^#[0-9a-f]{6}$/i.test(value)) out[key] = value;
     }
     return out;
   }
@@ -68,7 +68,7 @@
     document.body.classList.toggle('no-rail', !theme.showRail);
     byId('wallpaper').style.backgroundImage = image ? `url("${image}")`
       : theme.gradient ? `linear-gradient(135deg, ${theme.accent}, ${theme.accent2})` : 'none';
-    custom.textContent = theme.css;
+    custom.textContent = typography(theme.css);
   }
 
   function save() {

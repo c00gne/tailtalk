@@ -82,7 +82,7 @@ async function run(){
   await guest.click('#muteBtn');
   assert.equal(await guest.getAttribute('#muteBtn','aria-pressed'),'true');
   await guest.click('#hangup');
-  await guest.waitForSelector('#voicePanel:hidden',{state:'hidden'});
+  await guest.waitForSelector('#voicePanel',{state:'hidden'});
   await guest.click('#settingsBtn');
   await guest.click('#closeSettings');
   assert.deepEqual(errors,[]);
