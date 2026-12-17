@@ -62,7 +62,7 @@ function event(e){
       && JSON.stringify(e.textChannels)===JSON.stringify(textChannels) && JSON.stringify(e.voiceChannels)===JSON.stringify(voiceChannels)
       && keys(e.history,textChannels) && textChannels.every(c=>page(e.history[c]));
     case 'users':return has('users') && roster(e.users);
-    case 'ping':return has();
+    case 'removed':case 'ping':return has();
     case 'chat':return has('channel','message') && channel(e.channel) && message(e.message);
     case 'page':return has('channel','messages') && channel(e.channel) && page(e.messages);
     case 'delete':return action(e);

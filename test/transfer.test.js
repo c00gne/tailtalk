@@ -95,3 +95,42 @@ for(const via of [false,true])test('offer, authorization, transfer and revocatio
     assert.match((await paused)[0].error,/denied/);
   }finally{a.manager.close();b.manager.close();a.client.close();b.client.close();await host.close()}
 });
+test('chunk corruption, interrupted writes, cancellation and free space failures keep final path absent',async t=>{
+  const root=await folder(t);
+  const src=path.join(root,'item');
+  await fs.writeFile(src,Buffer.alloc(600000,81));
+  const offer=await snapshot(src);
+  const job=()=>({temp:path.join(root,crypto.randomUUID()+'.part'),dest:path.join(root,'final'),written:new Map(),offset:0});
+  async function* corrupt(){
+    let i=0;
+    for await(const b of encode(offer,0)){
+      if(++i===4)b[10]^=1;
+      yield b;
+    }
+  }
+  await assert.rejects(receive(corrupt(),offer,job()),/verification/);
+  const ctrl=new AbortController();
+  const cancelled=job();cancelled.signal=ctrl.signal;
+  await assert.rejects(receive(encode(offer,0),offer,cancelled,()=>ctrl.abort()),/Cancel/);
+  const stat=t.mock.method(fs,'statfs',async()=>({bavail:0n,bsize:1n}));
+  await assert.rejects(receive(encode(offer,0),offer,job()),/disk space/);
+  stat.mock.restore();
+  await assert.rejects(fs.stat(path.join(root,'final')),{code:'ENOENT'});
+});
+test('parallel transfers stay independent and mid-stream edits abort',async t=>{
+  const root=await folder(t);
+  const src=path.join(root,'source');
+  await fs.writeFile(src,Buffer.alloc(900000,33));
+  const offer=await snapshot(src);
+  await Promise.all([0,1,2].map(async index=>{
+    const job={temp:path.join(root,index+'.part'),dest:path.join(root,index+'.bin'),written:new Map(),offset:0};
+    await receive(encode(offer,0),offer,job);
+    assert.deepEqual(await fs.readFile(job.dest),await fs.readFile(src));
+  }));
+  await assert.rejects(async()=>{
+    let first=true;
+    for await(const b of encode(offer,0))if(b.length>100000&&first){
+      first=false;await fs.appendFile(src,'changed');
+    }
+  },/changed/);
+});

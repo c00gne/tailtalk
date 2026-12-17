@@ -2,7 +2,26 @@ const http=require('node:http');
 const fs=require('node:fs/promises');
 const path=require('node:path');
 const {randomUUID}=require('node:crypto');
-const {pipeline}=require('node:stream/promises');
+const {finished}=require('node:stream/promises');
+async function pump(source,out,ctrl){
+  const closed=finished(out,{readable:false,cleanup:true}).catch(err=>{ctrl.abort();return err});
+  const stop=()=>out.destroy();
+  ctrl.signal.addEventListener('abort',stop,{once:true});
+  try{
+    for await(const block of source){
+      if(ctrl.signal.aborted||out.destroyed)throw Error('Transfer stopped');
+      if(block.length)await new Promise((resolve,reject)=>{
+        const error=()=>reject(Error('Stream closed'));
+        out.once('close',error);
+        out.write(block,err=>{out.off('close',error);if(err)reject(err);else resolve()});
+      });
+    }
+    out.end();
+    const failure=await closed;
+    if(failure)throw failure;
+  }catch(err){out.destroy();throw err}
+  finally{ctrl.signal.removeEventListener('abort',stop)}
+}
 const {snapshot,encode,receive}=require('./transfer');
 const P=require('./protocol');
 function response(req){
@@ -15,8 +34,9 @@ function response(req){
     req.end();
   });
 }
-function shares({address,identify,client,notify,confirm,thumbnail,port=47801}){
+function shares({address,identify,client,notify,confirm,thumbnail,remember,host,restore,port=47801}){
   const mine=new Map(), cards=new Map(), grants=new Map(), requests=new Map(), jobs=new Map(), outgoing=new Map();
+  let restored=false;
   let listener, opening, timer, epoch=0, pending=0;
   const send=m=>client()?.send(m);
   const checkIP=ip=>P.isTailscaleIP(ip)||address==='127.0.0.1'&&ip===address;
@@ -37,7 +57,8 @@ function shares({address,identify,client,notify,confirm,thumbnail,port=47801}){
     listener?.closeAllConnections();
     listener=null;
   }
-  function revoke(id){
+  function revoke(id,forget=true){
+    if(forget&&mine.get(id)?.remember)remember.remove(id).catch(()=>notify({type:'error',error:'Could not remove saved offer'}));
     if(!mine.delete(id))return;
     for(const job of outgoing.values())if(job.offer===id)job.ctrl.abort();
     for(const [key,g] of grants)if(g.id===id)grants.delete(key);
@@ -49,10 +70,17 @@ function shares({address,identify,client,notify,confirm,thumbnail,port=47801}){
     const g=grants.get(key),offer=mine.get(id);
     if(!g||g.id!==id||g.ip!==ip||g.until<Date.now()||!offer||!P.n(offset,offer.size)||outgoing.size>=4)throw Error('Invalid permission');
     grants.delete(key);
+    const start=epoch;
     const login=await identify(ip);
+    if(link&&(offer.ask||offer.allow.length)&&!await confirm(login,offer.name,true))throw Error('Relay declined');
+    if(start!==epoch)throw Error('Disconnected');
     if(!login||login!==g.login||mine.get(id)!==offer||offer.until<Date.now()||outgoing.size>=4)throw Error('Access denied');
-    if(offer.limit && !offer.downloaders.has(g.request) && offer.downloaders.size>=offer.limit)throw Error('Limit reached');
-    if(offer.limit)offer.downloaders.add(g.request);
+    const ticket=login+'|'+ip+'|'+g.request;
+    if(offer.limit){
+      const last=offer.downloaders.get(ticket);
+      if(last===undefined&&offer.downloaders.size>=offer.limit||last===true||last==='busy')throw Error('Limit reached');
+      offer.downloaders.set(ticket,'busy');
+    }
     const ctrl=new AbortController();
     const job={id:randomUUID(),offer:id,ctrl,offset,name:offer.name,size:offer.size,peer:login,route:link?'Via host':'Direct'};
     outgoing.set(job.id,job);
@@ -62,7 +90,12 @@ function shares({address,identify,client,notify,confirm,thumbnail,port=47801}){
       else res.writeHead(200,{'content-type':'application/octet-stream','cache-control':'no-store'});
       const tick=progress(job);
       tick(offset);
-      await pipeline(encode(offer,offset,tick),out,{signal:ctrl.signal});
+      await pump(encode(offer,offset,tick),out,ctrl);
+      if(offer.limit)offer.downloaders.set(ticket,true);
+    }catch(error){
+      if(offer.limit)offer.downloaders.set(ticket,false);
+      notify({type:'error',error:error.message.includes('changed')?'File changed. Revoke and share it again.':'Transfer interrupted'});
+      throw error;
     }finally{outgoing.delete(job.id);notify({type:'removed',id:job.id})}
   }
   async function listen(){
@@ -90,28 +123,45 @@ function shares({address,identify,client,notify,confirm,thumbnail,port=47801}){
     }).finally(()=>{opening=null});
     return opening;
   }
-  async function add(root,options){
+  async function add(root,options,saved){
+    if(options.remember&&options.limit)throw Error('Count-limited offers are session only');
     const start=epoch;
     if(mine.size>=32)throw Error('Maximum 32 active offers');
     const info=await snapshot(root);
     const {name,size,folder,signature}=info;
-    const offer={id:randomUUID(),name,size,folder,signature,channel:options.channel};
-    if(thumbnail&&!folder&&size<=8388608&&/\.(png|jpe?g|webp)$/i.test(name)){
+    if(saved&&require('./remember').stamp(info)!==saved.stamp)throw Error('Saved share has changed');
+    const offer={id:saved?.id||randomUUID(),name,size,folder,signature,channel:options.channel};
+    if(thumbnail&&!options.ask&&!options.allow.length&&!folder&&size<=8388608&&/\.(png|jpe?g|webp)$/i.test(name)){
       const image=await thumbnail(root);
       if(image&&image.length<=36000)offer.thumbnail=image;
     }
     if(start!==epoch)throw Error('Connection changed');
     await listen();
     if(start!==epoch||mine.size>=32){stopListener();throw Error('Could not start offer')}
-    mine.set(offer.id,{...info,offer,until:options.minutes?Date.now()+options.minutes*60000:Infinity,
-      limit:options.limit,downloaders:new Set(),ask:options.ask,allow:options.allow});
+    const until=saved?.until||(options.minutes?Date.now()+options.minutes*60000:Infinity);
+    mine.set(offer.id,{...info,offer,until,remember:options.remember,
+      limit:options.limit,downloaders:new Map(),ask:options.ask,allow:options.allow});
     if(await send({type:'offer',offer})!==204){revoke(offer.id);throw Error('Offer declined. Check your Tailscale login and channel rights.')}
+    if(options.remember&&!saved){
+      try{await remember.add({host,id:offer.id,root,options,until:until===Infinity?null:until,stamp:require('./remember').stamp(info)})}
+      catch(err){revoke(offer.id);throw err}
+    }
     notify({type:'mine',id:offer.id,name,size});
   }
   async function event(e){
     switch(e.type){
       case 'welcome':
         for(const v of mine.values())send({type:'offer',offer:v.offer});
+        if(remember&&!restored){
+          restored=true;
+          const start=epoch;
+          for(const row of await remember.load(host)){
+            if(start!==epoch)return;
+            if(await restore(row)&&start===epoch){
+              try{await add(row.root,row.options,row)}catch{notify({type:'error',error:'Saved share unavailable or changed'})}
+            }else await remember.remove(row.id);
+          }
+        }
         break;
       case 'offer':
         if(!checkIP(e.ip)||(!cards.has(e.offer.id)&&cards.size>=128))return;
@@ -165,6 +215,7 @@ function shares({address,identify,client,notify,confirm,thumbnail,port=47801}){
       const card=cards.get(job.offer.id);
       if(!card?.online||card.offer.signature!==job.offer.signature||card.ip!==job.ip||card.login!==job.login)throw Error('Sender offline or offer changed');
       if(await identify(card.ip)!==card.login)throw Error('Sender identity mismatch');
+      if(job.signal.aborted)throw Error('Cancelled');
       const headers={'x-tailtalk-client':'1','x-offset':String(job.offset),'x-grant':await grant(job)};
       job.route='Direct';
       try{
@@ -172,11 +223,12 @@ function shares({address,identify,client,notify,confirm,thumbnail,port=47801}){
         req.setTimeout(2500,()=>req.destroy(Error('Direct timeout')));
         input=await response(req);
       }catch(err){
-        if(job.signal.aborted)throw err;
+        if(job.signal.aborted||err.message.startsWith('Transfer refused'))throw err;
         job.route='Via host';
         headers['x-grant']=await grant(job);
         input=await response(client().relay('/via/'+job.offer.id,job.signal,headers));
       }
+      input.req?.removeAllListeners('timeout');
       input.setTimeout(30000,()=>input.destroy(Error('Transfer stalled')));
       input.on('error',()=>job.ctrl.abort());
       const tick=progress(job);tick(job.offset);
@@ -210,7 +262,7 @@ function shares({address,identify,client,notify,confirm,thumbnail,port=47801}){
     await run(job);
   }
   function control({id,action}){
-    if(action==='all')return [...mine.keys()].forEach(revoke);
+    if(action==='all')return [...mine.keys()].forEach(key=>revoke(key));
     if(action==='revoke')return revoke(id);
     if(action==='stop')return outgoing.get(id)?.ctrl.abort();
     const job=jobs.get(id);
@@ -229,7 +281,7 @@ function shares({address,identify,client,notify,confirm,thumbnail,port=47801}){
   }
   function close(){
     offline();
-    for(const id of [...mine.keys()])revoke(id);
+    for(const id of [...mine.keys()])revoke(id,false);
     for(const id of jobs.keys())control({id,action:'cancel'})?.catch(console.warn);
   }
   return {event,add,download,control,offline,close,card:id=>cards.get(id)?.offer};

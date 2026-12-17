@@ -8,6 +8,7 @@
 </head>
 <body>
   <div id="wallpaper"></div>
+  <div id="titleBar"><span></span>Tailtalk</div>
   <section id="login">
     <form id="loginForm" class="card">
       <div class="brand"><svg viewBox="0 0 48 48" aria-hidden="true"><rect width="48" height="48" rx="15" fill="currentColor"/><path d="M10 24v4m7-12v16m7-22v28m7-20v12m7-9v5" stroke="var(--on-accent)" stroke-width="4" stroke-linecap="round"/></svg><h1>Tailtalk</h1><select id="language" aria-label="Language"><option value="en">English</option><option value="de">Deutsch</option><option value="ru">Русский</option><option value="uk">Українська</option></select></div>
@@ -75,6 +76,7 @@
     <label>Download limit <input id="limit" type="number" min="0" max="10000" value="0"></label></div>
     <p class="dim">Zero means unlimited.</p>
     <label class="check"><input type="checkbox" id="ask"> Ask me before each download</label>
+    <label class="check"><input type="checkbox" id="rememberOffer"> Offer to restore on next launch</label>
     <div class="row"><button id="sendPC" class="primary">Choose files</button><button id="sendFolder">Choose folder</button></div>
     <hr><button id="sendHost">Upload to host · 100 MB</button>
     <p class="dim">Available while you’re offline. Everyone on this server can download it.</p>
@@ -134,6 +136,7 @@
       <h2>Presets</h2><div id="presets"></div><button id="randomize">Surprise me</button>
       <label class="check"><input type="checkbox" data-theme="auto"> Follow system light / dark</label>
       <h2>Liquid Glass</h2>
+      <label class="check"><input type="checkbox" data-theme="mica"> Windows 11 Mica</label>
       <label>Quality <select data-theme="quality"><option value="off">Off</option><option value="lite">Lite</option><option value="full">Full</option></select></label>
       <div id="glassOptions"></div>
       <h2>Colours</h2>
@@ -147,11 +150,20 @@
       <label>Photo <input type="file" id="wallpaperFile" accept="image/*"></label>
       <button id="removeWallpaper">Remove photo</button>
       <label>Blur <input type="range" data-theme="blur" min="0" max="30" step="1"></label><label>Darken or fade <input type="range" data-theme="dim" min="0" max="90" step="1"></label><label>Panel opacity <input type="range" data-theme="opacity" min="20" max="100" step="1"></label>
+      <h2>Identity</h2>
+      <label>Local avatar <input type="file" id="avatarImage" accept="image/png,image/jpeg,image/webp"></label>
+      <label>Name colour <input type="color" data-theme="nameColor"></label>
+      <label>Status <input maxlength="64" data-theme="status"></label>
       <h2>Layout</h2>
       <label>Message style <select data-theme="style"><option value="flat">Flat</option><option value="bubbles">Bubbles</option><option value="irc">IRC</option><option value="compact">Compact</option></select></label>
       <label>Chat text size <input type="range" min="12" max="24" data-theme="chatSize"></label>
       <label>Sidebar width <input type="range" min="230" max="350" data-theme="sidebarWidth"></label>
       <label>Members width <input type="range" min="160" max="300" data-theme="memberWidth"></label>
+      <label>System font <select id="fontList" data-theme="family"><option value="">Default</option></select></label>
+      <label>Sound pack <select data-theme="sounds"><option value="classic">Classic</option><option value="soft">Soft</option><option value="silent">Silent</option></select></label>
+      <label>Mute sound <input id="muteSound" type="file" accept="audio/wav,audio/mpeg"></label>
+      <label>Deafen sound <input id="deafenSound" type="file" accept="audio/wav,audio/mpeg"></label>
+      <label>Deafen volume <input type="range" min="0" max="100" data-theme="deafenVolume"></label>
       <label>Sound volume <input type="range" min="0" max="100" data-theme="sound"></label>
       <label>Gaps between panels <input type="range" data-theme="gap" min="0" max="20" step="1"></label><label>Corner roundness <input type="range" data-theme="radius" min="0" max="24" step="1"></label><label>Text size <input type="range" data-theme="size" min="12" max="18" step="1"></label>
       <label>Font <select data-theme="font"><option value="system">System</option><option value="mono">Monospace</option><option value="serif">Serif</option><option value="rounded">Rounded</option></select></label>
@@ -163,6 +175,7 @@
       <p class="dim">Only .msg, .msg p, .msg a and .msg b can change colour, weight, italic or underline.</p>
       <textarea data-theme="css" rows="6" spellcheck="false" placeholder=".msg b { color: hotpink; }"></textarea>
       <h2>Share</h2>
+      <button id="themeSend">Share colours in chat</button>
       <div class="row"><button id="exportTheme">Export theme</button><label class="fileButton">Import theme<input type="file" id="importTheme" accept=".json"></label></div>
       <p id="themeError" role="alert"></p>
       <p class="dim">Ctrl+Shift+Backspace resets the look if custom CSS breaks it.</p>
@@ -170,6 +183,7 @@
   </aside>
 
   <svg width="0" height="0" aria-hidden="true" style="position:absolute"><filter id="lens" x="0%" y="0%" width="100%" height="100%"><feTurbulence type="fractalNoise" baseFrequency=".014" numOctaves="2" result="wave"/><feDisplacementMap in="SourceGraphic" in2="wave" id="displace" scale="4" xChannelSelector="R" yChannelSelector="G"/></filter></svg>
+  <dialog id="themePreview"><h2>Preview theme</h2><p>Only colours and message style will change.</p><button id="themeAccept" class="primary">Apply</button> <button id="themeRevert">Cancel</button></dialog>
   <div id="toast" role="status" hidden></div>
   <script src="ice.js"></script>
   <script src="theme-safe.js"></script>

@@ -57,7 +57,8 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
   let voiceSeq = 0;
   let saveTimer = null;
   let fileDir = sharedDir;
-  let activeUploads = 0;
+  if(fileDir && fs.existsSync(fileDir) && fs.lstatSync(fileDir).isSymbolicLink())throw Error('Choose a storage folder without links');
+  let activeUploads = 0,moving=false;
   const managedBytes = (dir) => {
     try {
       return fs.readdirSync(dir, { withFileTypes: true }).reduce((sum, entry) => {
@@ -65,7 +66,7 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
         const stat = fs.statSync(path.join(dir, entry.name));
         return sum + (stat.isFile() ? stat.size : 0);
       }, 0);
-    } catch { return 0; }
+    } catch(err) { if(err.code==='ENOENT'||!dir)return 0;throw err; }
   };
   let usedStorage = managedBytes(fileDir);
 
@@ -122,6 +123,7 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
   const actions = {
     ...offers.actions,
     chat(user, { channel, text, nonce }) {
+      if(moving)return 429;
       text = clean(text, 2000);
       if (nonce && history[channel].some(m=>m.nonce===nonce && (m.authorId===user.id || (user.login && user.login===m.login)))) return;
       if (!chats.hit(user.ip)) return 429;
@@ -161,6 +163,7 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
       if (!TEXT_CHANNELS.includes(channel)) return;
       const index = history[channel].findIndex((m) => m.id === id && (m.authorId === user.id || (user.login && user.login===m.login)));
       if (index < 0) return;
+      if(moving&&history[channel][index].file)return 409;
       const [message] = history[channel].splice(index, 1);
       removeFile(message);
       saveTimer ??= setTimeout(save, 1000);
@@ -196,7 +199,7 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
       const size = Number(req.headers['content-length']);
       if (!fileDir || !Number.isSafeInteger(size) || size < 1 || size > MAX_FILE_BYTES) return res.writeHead(413).end();
       if (usedStorage + size > MAX_SHARED_BYTES) return res.writeHead(507).end();
-      if(activeUploads>=6) return res.writeHead(429).end();
+      if(moving||activeUploads>=6) return res.writeHead(429).end();
       let requestedName = String(req.headers['x-file-name'] || 'file');
       try { requestedName = decodeURIComponent(requestedName); } catch { /* use the raw, sanitized value */ }
       const name = path.basename(requestedName).replace(/[\x00-\x1f<>:"/\\|?*]/g, '_').slice(0, 180) || 'file';
@@ -206,7 +209,10 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
       const channel = TEXT_CHANNELS.includes(req.headers['x-channel']) ? req.headers['x-channel'] : 'general';
       const id = crypto.randomUUID();
       const target = path.join(fileDir, `.tailtalk-${id}`);
-      try { fs.mkdirSync(fileDir, { recursive: true }); } catch { return res.writeHead(500).end(); }
+      try {
+        if(!fs.existsSync(fileDir))fs.mkdirSync(fileDir,{recursive:true});
+        if(fs.lstatSync(fileDir).isSymbolicLink())throw Error('Unsafe storage');
+      } catch { return res.writeHead(500).end(); }
       const out = fs.createWriteStream(target, { flags: 'wx' });
       usedStorage += size;
       activeUploads++;
@@ -246,6 +252,7 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
         res.writeHead(200, { 'content-length': stat.size, 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
         const stream = fs.createReadStream(file);
         stream.on('error', () => { if (!res.headersSent) res.writeHead(404).end(); else res.destroy(); });
+        res.on('close',()=>stream.destroy());
         stream.pipe(res);
       });
       return;
@@ -322,6 +329,7 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
   server.requestTimeout = 0; // relay may run for hours, enforce inactivity and per-route deadlines instead
   server.maxConnections = 128;
 
+  server.on('connection',socket=>socket.setTimeout(35000,()=>socket.destroy()));
   const heartbeat = setInterval(() => {offers.sweep();broadcast('ping', {})}, 10000);
 
   return new Promise((resolve, reject) => {
@@ -331,7 +339,10 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
       saveHistory(){save();return saving},
       moderate(next,kick){
         policy=next;
-        for(const u of users.values()) if(denied(u)||u.id===kick||(u.voice&&!canWrite(u,u.voice))) u.res.destroy();
+        for(const u of users.values()){
+          if(denied(u)||u.id===kick){emit(u,'removed',{});u.res.end()}
+          else if(u.voice&&!canWrite(u,u.voice))actions.voice(u,{channel:null});
+        }
       },
       async close() {
         clearInterval(heartbeat);
@@ -339,6 +350,11 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
         server.closeAllConnections();
         await new Promise((done) => server.close(done));
         await saving;
+      },
+      lockStorage(){
+        if(activeUploads||moving)throw Error('An upload is still in progress');
+        moving=true;
+        return ()=>{moving=false};
       },
       setSharedDir(dir) {
         if (activeUploads) throw new Error('An upload is still in progress');

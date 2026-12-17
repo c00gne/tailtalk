@@ -3,6 +3,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
 const assert = require('node:assert/strict');
+if(process.argv.includes('low'))process.env.BENCH_LOW='1';
 const apps = [];
 const errors = [];
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -25,13 +26,17 @@ async function open(index) {
 }
 async function metrics(label) {
   const sample = () => apps[0].evaluate(({app}) => app.getAppMetrics().map(m=>[m.pid,m.cpu.percentCPUUsage]));
-  await sample();
+  const before=await apps[0].evaluate(({app})=>app.getAppMetrics().map(m=>[m.pid,m.cpu.cumulativeCPUUsage]));
+  const start=performance.now();
   await wait(3000);
   const rows = await sample();
+  const after=await apps[0].evaluate(({app})=>app.getAppMetrics().map(m=>[m.pid,m.cpu.cumulativeCPUUsage]));
+  const seconds=(performance.now()-start)/1000;
+  const cpu=after.reduce((sum,[pid,total])=>sum+Math.max(0,total-(before.find(pair=>pair[0]===pid)?.[1]??total)),0);
   const ids = rows.map(r=>Number(r[0])).join(',');
   const ws = process.platform === 'win32' ? Number(execFileSync('powershell.exe',['-NoProfile','-Command',
     '(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $_.IDProcess -in @('+ids+') } | Measure-Object WorkingSetPrivate -Sum).Sum'],{windowsHide:true}))/1048576 : null;
-  console.log(label, {privateMiB:ws || null,cpuPercent:rows.reduce((n,r)=>n+r[1],0)});
+  console.log(label, {privateMiB:ws || null,cpuPercent:cpu*100/seconds/require('node:os').cpus().length});
 }
 async function chat(page, text) {
   await page.fill('#message',text);
@@ -40,6 +45,20 @@ async function chat(page, text) {
 async function run(){
   const page=await open(0);
   const mode=process.argv[2];
+  if(mode==='scroll'){
+    console.log('Scrolling',await page.evaluate(async()=>{
+      history[channel]=Array.from({length:10000},(_,i)=>({id:String(i),name:'Alex',text:'Row '+i,at:Date.now()}));
+      renderMessages();
+      const root=document.getElementById('messages');
+      const frame=()=>new Promise(requestAnimationFrame);
+      await frame();await frame();
+      const start=await frame();
+      let end=start;
+      for(let i=0;i<180;i++){root.scrollTop-=32;end=await frame()}
+      return {fps:180000/(end-start),nodes:root.querySelectorAll('.msg').length};
+    }));
+    return;
+  }
   if(mode==='leaks'){
     const cdp=await page.context().newCDPSession(page);
     const heap=async()=>{
@@ -111,12 +130,42 @@ async function run(){
   await guest.getByText('The lobby is ready. Who’s joining?').waitFor({state:'detached'});
   await guest.click('#voiceChannels button');
   await guest.waitForSelector('#voicePanel:visible');
+  if(mode==='screen'){
+    await page.click('#voiceChannels button');
+    await page.waitForFunction(()=>[...peers.values()].some(p=>p.pc.connectionState==='connected'));
+    await page.click('#shareScreen');
+    const source=page.locator('.screenSource').filter({hasText:/^Tailtalk$/}).first();
+    await source.click();
+    await page.click('#startScreen');
+    await wait(2000);
+    console.log('Capture status',await page.evaluate(()=>({sharing:!!screenStream,notice:document.getElementById('chatNotice').textContent})));
+    await guest.waitForFunction(()=>document.querySelector('.streamTile video')?.videoWidth>0);
+    await page.click('#stopShare');
+    await page.waitForFunction(()=>screenStream===null);
+    console.log('Test window video arrived at guest');
+  }
   await guest.click('#muteBtn');
   assert.equal(await guest.getAttribute('#muteBtn','aria-pressed'),'true');
   await guest.click('#hangup');
   await guest.waitForSelector('#voicePanel',{state:'hidden'});
+  await page.click('#rail .openTheme');
+  await page.fill('#profileName','Saved');
+  await page.click('#saveProfile');
+  await page.click('#themeSend');
+  await guest.click('.themeCard');
+  await guest.click('#themeRevert');
+  await page.click('#attachBtn');
+  await page.click('#shareDialog [data-close]');
+  await page.click('#access');
+  await page.click('#saveRights');
   await guest.click('#settingsBtn');
   await guest.click('#closeSettings');
+  await guest.click('#leaveServer');
+  await guest.selectOption('#language','ru');
+  assert.match(await guest.innerText('#hostBtn'),/Создать/);
+  await guest.evaluate(()=>{localStorage.settings='{broken'});
+  await guest.reload();
+  await guest.waitForSelector('#name');
   assert.deepEqual(errors,[]);
   console.log('Desktop flows passed');
 }

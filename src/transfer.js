@@ -48,6 +48,8 @@ async function* frame(data){
 async function* encode(offer,offset,progress=()=>{}){
   if(!P.n(offset,offer.size))throw Error('Invalid offset');
   yield* frame(offer.manifest);
+  // Consumers must finish each write before requesting the next block.
+  const scratch=Buffer.allocUnsafe(CHUNK);
   let position=0;
   for(const item of offer.files){
     unchanged(item.stamp,await inspect(item.file));
@@ -56,7 +58,7 @@ async function* encode(offer,offset,progress=()=>{}){
       unchanged(item.stamp,await input.stat({bigint:true}));
       let start=Math.min(item.size,Math.max(offset-position,0));
       while(start<item.size){
-        const buf=Buffer.allocUnsafe(Math.min(CHUNK,item.size-start));
+        const buf=scratch.subarray(0,Math.min(CHUNK,item.size-start));
         const {bytesRead}=await input.read(buf,0,buf.length,start);
         if(bytesRead!==buf.length)throw Error('File changed during transfer');
         yield* frame(buf);
@@ -71,6 +73,7 @@ async function* encode(offer,offset,progress=()=>{}){
   yield* frame(Buffer.alloc(0));
 }
 async function* frames(source){
+  const scratch=Buffer.allocUnsafe(CHUNK);
   let block=Buffer.alloc(36),used=0,expected=null;
   for await(const chunk of source){
     let pos=0;
@@ -82,7 +85,7 @@ async function* frames(source){
         const length=block.readUInt32BE();
         if(length>CHUNK)throw Error('Oversized chunk');
         expected=block.subarray(4);
-        block=Buffer.allocUnsafe(length);used=0;
+        block=scratch.subarray(0,length);used=0;
         if(length)continue;
       }
       if(!(await hash(block)).equals(expected))throw Error('Chunk verification failed');
@@ -101,8 +104,15 @@ async function space(dir,bytes){
 }
 async function receive(source,offer,job,progress=()=>{}){
   const dir=path.dirname(job.dest);
+  if(!P.safeName(path.basename(job.dest)))throw Error('Unsafe destination');
+  if(job.signal?.aborted)throw Error('Cancelled');
   await space(dir,offer.size-job.offset);
   const it=frames(source);
+  try{
+    await receiveFrames(it,offer,job,progress);
+  }finally{await it.return()}
+}
+async function receiveFrames(it,offer,job,progress){
   const manifest=(await it.next()).value;
   if(!manifest||(await hash(manifest)).toString('hex')!==offer.signature)throw Error('Wrong manifest');
   const list=JSON.parse(manifest.toString());
@@ -139,6 +149,7 @@ async function receive(source,offer,job,progress=()=>{}){
     try{
       let written=start;
       while(written<item.size){
+        if(job.signal?.aborted)throw Error('Cancelled');
         const buf=(await it.next()).value;
         if(!buf?.length||written+buf.length>item.size)throw Error('Incomplete file');
         const result=await out.write(buf,0,buf.length,written);

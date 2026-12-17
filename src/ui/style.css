@@ -197,6 +197,12 @@ dialog[open]{animation:arrive var(--time) both}
   #sidebar header{padding:0 10px}
   #userPanel{gap:4px}
 }
-
-
-
+#myAvatar.hasPhoto{background-image:var(--image)!important;background-size:cover!important;color:transparent}
+#myName[data-status]:after{content:attr(data-status);display:block;font-size:11px;color:var(--dim);text-overflow:ellipsis;overflow:hidden}
+.themeCard span{display:inline-block;width:16px;height:16px;margin-left:6px;border-radius:50%;vertical-align:middle;border:1px solid var(--line)}
+#serverName{cursor:grab}
+#titleBar{display:none}.overlay #titleBar{display:flex;align-items:center;padding:0 16px;gap:8px;font-size:12px;font-weight:650;height:34px;background:var(--rail);-webkit-app-region:drag;user-select:none}
+#titleBar span{display:inline-block;width:10px;height:13px;border-left:3px solid var(--accent);border-right:3px solid var(--accent);border-radius:4px;transform:skew(-14deg)}
+.overlay #login,.overlay #app{height:calc(100vh - 34px)}
+.overlay #themeEditor{top:34px}
+@media(max-height:600px){.overlay dialog{max-height:calc(100vh - 46px);margin-top:38px}}

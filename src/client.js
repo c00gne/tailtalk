@@ -32,13 +32,17 @@ function connect({ ip, port, name, password = '', onEvent, onClose }) {
     headers: { ...HEADERS, 'x-password': encodeURIComponent(password) } }, (res) => {
     const refused = { 426:'Use Tailtalk 2 on both computers',403:'Access denied by host',401: 'Wrong server password', 429: 'Too many wrong passwords. Wait a minute.' };
     if (res.statusCode !== 200) return finish(refused[res.statusCode] || `Server refused the connection (${res.statusCode})`);
-    let buffer = '';
+    let buffer='',events=0,bytes=0,startWindow=Date.now();
     res.setEncoding('utf8');
     res.on('data', (chunk) => {
+      if(Date.now()-startWindow>1000){events=0;bytes=0;startWindow=Date.now()}
+      bytes+=chunk.length;
+      if(bytes>8000000)return finish('Event data limit exceeded');
       buffer+=chunk;
       if(buffer.length>2500000)return finish('Host sent too much data');
       let start=0,end;
       while((end=buffer.indexOf('\n\n',start))!==-1){
+        if(++events>1000)return finish('Event rate limit exceeded');
         let e;
         try{
           if(!buffer.startsWith('data: ',start))throw Error();
@@ -126,13 +130,17 @@ function connect({ ip, port, name, password = '', onEvent, onClose }) {
       done(received > MAX_FILE_BYTES ? new Error('File is larger than 100 MB') : null, chunk);
     } });
     try {
+      res.on('error',()=>outOfBand=true);
+      let outOfBand=false;
       await space(path.dirname(destination),expected);
+      if(outOfBand)throw Error('Connection interrupted');
       await pipeline(res, cap, fs.createWriteStream(temporary, { flags: 'wx' }));
       if (received !== expected) throw new Error('Download ended before the complete file arrived');
       await mark(temporary);
       await fs.promises.rename(temporary, destination);
     } catch (err) {
-      await fs.promises.rm(temporary, { force: true }).catch(() => {});
+      res.destroy();
+      await fs.promises.rm(temporary, { force: true }).catch(console.warn);
       throw err;
     }
   };

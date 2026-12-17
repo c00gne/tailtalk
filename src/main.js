@@ -16,12 +16,15 @@ function validPolicy(v){
 }
 let policy={allow:[],banned:[],channels:{},encrypt:false};
 if(fs.existsSync(policyFile)){
-  const data=JSON.parse(fs.readFileSync(policyFile,'utf8'));
-  if(!validPolicy(data))throw Error('Invalid host policy');
-  policy=data;
+  try{
+    const data=JSON.parse(fs.readFileSync(policyFile,'utf8'));
+    if(!validPolicy(data))throw Error('Invalid host policy');
+    policy=data;
+  }catch{policy.invalid=true}
 }
 const noArg=v=>v===undefined;
 const validators={
+  chrome:v=>P.keys(v,['color','symbolColor','mica'])&&[v.color,v.symbolColor].every(hex=>P.str(hex,7,7)&&/^#[0-9a-f]{6}$/i.test(hex))&&typeof v.mica==='boolean',
   diagnostics:noArg,self:noArg, discover:noArg, disconnect:noArg, shareFolder:noArg, getShareFolder:noArg, screenSources:noArg,disarmScreenSource:noArg,
   armScreenSource:v=>P.str(v,128), lowMemory:v=>typeof v==='boolean',host:v=>P.str(v,100,0),
   connect:v=>P.keys(v,['host','name','password'])&&P.str(v.host,255)&&P.str(v.name,32)&&P.str(v.password,100,0),
@@ -29,7 +32,7 @@ const validators={
   downloadFile:v=>P.keys(v,['name','id'])&&P.id(v.id)&&P.safeName(v.name),
   previewFile:v=>P.keys(v,['type','size','id'])&&P.id(v.id)&&P.str(v.type,120)&&P.n(v.size,8388608),
   hotkeys:v=>P.keys(v,['mute','deafen'])&&Object.values(v).every(k=>P.str(k,90,0)&&/^[A-Za-z0-9+]*$/.test(k)),
-  getPolicy:noArg,setPolicy:validPolicy,kick:P.id,send:P.action
+  getPolicy:noArg,setPolicy:validPolicy,kick:P.id,send:m=>P.action(m)&&['chat','voice','state','signal','delete','page'].includes(m.type)
 };
 const PORT = 47800;
 const UI = path.join(__dirname, 'ui');
@@ -51,14 +54,18 @@ let server = null;
 let client = null;
 let sharing,sharingHost,sessionEpoch=0;
 function transfer(data){toUI('transfer',data)}
-const options=v=>P.keys(v,['channel','minutes','limit','allow','ask','folder'])&&P.channel(v.channel)&&P.n(v.minutes,525600)&&P.n(v.limit,10000)&&list(v.allow)&&typeof v.ask==='boolean'&&typeof v.folder==='boolean';
+const options=v=>P.keys(v,['channel','minutes','limit','allow','ask','folder','remember'])&&typeof v.remember==='boolean'&&P.channel(v.channel)&&P.n(v.minutes,525600)&&P.n(v.limit,10000)&&list(v.allow)&&typeof v.ask==='boolean'&&typeof v.folder==='boolean';
 Object.assign(validators,{
   share:options,receive:P.id,
   transfer:v=>P.keys(v,['action','id'])&&['all','stop','revoke','resume','cancel','pause'].includes(v.action)&&(v.action==='all'||P.id(v.id))
 });
-function makeShares(address){
-  return require('./shares').shares({address,identify:tailscale.whois,client:()=>client,notify:transfer,
-    confirm:async(login,name)=>(await dialog.showMessageBox(win,{message:login+' requests '+name,buttons:['Deny','Allow once'],defaultId:0})).response===1,
+const remember=require('./remember').remembered(path.join(app.getPath('userData'),'shares.bin'),safeStorage);
+function makeShares(address,host){
+  return require('./shares').shares({address,host,remember,
+    restore:async row=>options(row.options)&&P.id(row.id)&&(await dialog.showMessageBox(win,{
+      message:'Resume sharing on '+host+'?',detail:row.root,buttons:['Forget','Resume'],defaultId:0})).response===1,
+    identify:tailscale.whois,client:()=>client,notify:transfer,
+    confirm:async(login,name,relay)=>(await dialog.showMessageBox(win,{message:relay?'Allow the host to read and forward '+name+' for '+login+'? The host reports the requester.':login+' requests '+name,buttons:['Deny','Allow once'],defaultId:0})).response===1,
     thumbnail:async file=>{
       const thumb=await nativeImage.createThumbnailFromPath(file,{width:120,height:90}).catch(()=>null);
       return thumb?'data:image/jpeg;base64,'+thumb.toJPEG(65).toString('base64'):null;
@@ -79,6 +86,7 @@ const toUI = (channel, data) => { if (win && !win.isDestroyed()) win.webContents
 function createWindow() {
   win = new BrowserWindow({
     width: 1180, height: 740, minWidth: 820, minHeight: 520,
+    ...(process.platform==='win32'?{titleBarStyle:'hidden',titleBarOverlay:{height:34,color:'#091721',symbolColor:'#edf8ff'}}:{}),
     backgroundColor: '#1e2025', title: 'Tailtalk',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), backgroundThrottling: false,
       sandbox: true, contextIsolation: true, nodeIntegration: false, spellcheck: false, devTools: !app.isPackaged,
@@ -108,6 +116,11 @@ function disconnect() {
   client = null;
 }
 
+handle('chrome',({color,symbolColor,mica})=>{
+  if(process.platform!=='win32')return;
+  win.setTitleBarOverlay({height:34,color,symbolColor});
+  if(Number(os.release().split('.')[2])>=22621)win.setBackgroundMaterial(mica&&!lowMemory?'mica':'none');
+});
 handle('diagnostics',async()=>{
   const result=await dialog.showSaveDialog(win,{defaultPath:'tailtalk-diagnostics.json'});
   if(!result.canceled)await health.save(result.filePath,app.getVersion());
@@ -137,6 +150,7 @@ handle('discover', async () => {
 
 handle('host', async (password) => {
   const ip = await tailscale.selfIP();
+  if(policy.invalid)throw Error('Host policy is damaged. Restore access.json before hosting.');
   if (!ip) throw new Error('Tailscale is not running. Start it and sign in, then try again.');
   // Listen on the Tailscale address only, never on the LAN or the internet.
   await server?.close();
@@ -156,7 +170,8 @@ handle('connect', async ({ host, name, password }) => {
   const currentEpoch=sessionEpoch;
   const [ip,address]=await Promise.all([tailscale.resolveHost(String(host).trim()),tailscale.selfIP()]);
   if(currentEpoch!==sessionEpoch)return;
-  if(sharingHost!==ip||!sharing){sharing?.close();sharing=makeShares(address);sharingHost=ip}
+  if(!address)throw Error('Tailscale is unavailable');
+  if(sharingHost!==ip||!sharing){sharing?.close();sharing=makeShares(address,ip);sharingHost=ip}
   const current = client = connect({
     ip, port: PORT, name: String(name), password: String(password || ''),
     onEvent: event=>{
@@ -192,7 +207,7 @@ handle('receive',async id=>{
   const offer=selected?.card(id);
   if(!offer||!await confirmSave(offer.name,offer.folder))return;
   const result=offer.folder?await dialog.showOpenDialog(win,{properties:['openDirectory','createDirectory']}):await dialog.showSaveDialog(win,{defaultPath:offer.name});
-  if(!result.canceled&&selected===sharing)await selected.download(id,offer.folder?path.join(result.filePaths[0],offer.name):result.filePath);
+  if(!result.canceled&&selected===sharing&&selected.card(id)===offer)await selected.download(id,offer.folder?path.join(result.filePaths[0],offer.name):result.filePath);
 });
 handle('transfer',v=>sharing?.control(v));
 handle('getShareFolder', async () => sharedDir);
@@ -201,42 +216,54 @@ handle('shareFolder', async () => {
   if (choice.canceled || !choice.filePaths[0]) return sharedDir;
   const nextDir = path.join(choice.filePaths[0], 'Tailtalk Shared');
   if (nextDir === sharedDir) return sharedDir;
-  fs.mkdirSync(nextDir, { recursive: true });
-  const copied = [];
-  try {
-    if (fs.existsSync(sharedDir)) {
-      for (const name of fs.readdirSync(sharedDir)) {
-        if (!/^\.tailtalk-[\da-f-]{36}$/i.test(name)) continue;
-        const from = path.join(sharedDir, name);
-        if (!fs.lstatSync(from).isFile()) continue;
-        const to = path.join(nextDir, name);
-        fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
-        copied.push([from, to]);
+  const origin=sharedDir;
+  const host=server;
+  const unlock=host?.lockStorage();
+  const copied=[];
+  const preference=path.join(app.getPath('userData'),'shared-dir.txt');
+  try{
+    await fs.promises.mkdir(nextDir,{recursive:true});
+    if((await fs.promises.lstat(nextDir)).isSymbolicLink())throw Error('Choose a folder without links');
+    if(fs.existsSync(origin)){
+      for(const name of await fs.promises.readdir(origin)){
+        if(!name.startsWith('.tailtalk-')||!P.id(name.slice(10)))continue;
+        const from=path.join(origin,name),to=path.join(nextDir,name);
+        const info=await fs.promises.lstat(from);
+        if(!info.isFile()||info.nlink!==1)throw Error('Unexpected shared file');
+        await fs.promises.copyFile(from,to,fs.constants.COPYFILE_EXCL);
+        copied.push([from,to]);
       }
     }
-    server?.setSharedDir(nextDir);
-  } catch (err) {
-    for (const [, to] of copied) fs.rmSync(to, { force: true });
-    throw new Error(err.message === 'An upload is still in progress' ? 'Wait for file uploads to finish before changing folders.' : `Could not move shared files: ${err.message}`);
-  }
-  for (const [from] of copied) fs.rmSync(from, { force: true });
-  sharedDir = nextDir;
-  fs.writeFileSync(path.join(app.getPath('userData'), 'shared-dir.txt'), sharedDir, 'utf8');
+    if(host!==server||origin!==sharedDir)throw Error('Server changed during migration');
+    await fs.promises.writeFile(preference+'.tmp',nextDir);
+    host?.setSharedDir(nextDir);
+    try{await fs.promises.rename(preference+'.tmp',preference)}
+    catch(err){host?.setSharedDir(origin);throw err}
+    sharedDir=nextDir;
+  }catch(err){
+    for(const [,to] of copied)await fs.promises.rm(to,{force:true}).catch(console.warn);
+    throw err;
+  }finally{unlock?.()}
+  for(const [from] of copied)await fs.promises.rm(from,{force:true}).catch(console.warn);
   return sharedDir;
 });
 
 handle('uploadFile', async (file) => {
   if (!client) throw new Error('Join a server before sending files');
+  const selected=client;
   const choice = await dialog.showOpenDialog(win, { title: 'Choose a photo or file to send', properties: ['openFile'] });
   if (choice.canceled || !choice.filePaths[0]) return false;
+  if(selected!==client)throw Error('Connection changed');
   return client.uploadFile(choice.filePaths[0], String(file.channel || 'general'));
 });
 
 handle('downloadFile', async ({ id, name }) => {
   if (!client) throw new Error('Not connected to a server');
+  const selected=client;
   if(!await confirmSave(name))return false;
   const choice = await dialog.showSaveDialog(win, { title: 'Save shared file', defaultPath: path.basename(name || 'download') });
   if (choice.canceled || !choice.filePath) return false;
+  if(selected!==client)throw Error("Connection changed");
   await client.downloadFile(String(id), choice.filePath);
   return true;
 });
@@ -290,7 +317,8 @@ app.whenReady().then(() => {
   protocol.handle('app', (req) => {
     const requestUrl = new URL(req.url);
     if (requestUrl.hostname !== 'tailtalk') return new Response('Not found', { status: 404 });
-    const file = path.join(UI, decodeURIComponent(requestUrl.pathname));
+    if(!/^\/[a-z0-9-]+\.(?:html|css|js)$/.test(requestUrl.pathname))return new Response('Not found',{status:404});
+    const file = path.join(UI,requestUrl.pathname);
     if (!file.startsWith(UI + path.sep)) return new Response('Not found', { status: 404 });
     return net.fetch(pathToFileURL(file).toString());
   });
@@ -302,7 +330,7 @@ app.whenReady().then(() => {
   const canCapture = () => !!selectedScreen && selectedScreen.expires > Date.now();
   session.defaultSession.setPermissionRequestHandler((wc, permission, done, details) => {
     if (permission === 'display-capture') return done(wc===win?.webContents && mine(wc.getURL()) && canCapture() && !details.mediaTypes?.includes('audio'));
-    done(wanted.includes(permission) && mine(wc.getURL()) && !details.mediaTypes?.includes('video'));
+    done(wc===win?.webContents && wanted.includes(permission) && mine(wc.getURL()) && !details.mediaTypes?.includes('video'));
   });
   session.defaultSession.setPermissionCheckHandler((_wc, permission, origin) =>
     permission === 'display-capture' ? mine(origin) && canCapture() : wanted.includes(permission) && mine(origin));

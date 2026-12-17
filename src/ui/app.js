@@ -91,6 +91,9 @@ function lost(reason) {
   closePeers();
   if (!target) return;
   const message = String(reason).replace(/^Error invoking remote method '\w+': (Error: )?/, '');
+  if(wasIn&&/Wrong server password|Access denied|Use Tailtalk 2/.test(message)){
+    leaveServer().then(()=>{$('error').textContent=message});return;
+  }
   if (!wasIn) { target = null; $('error').textContent = message; return; }
   for(const o of offers.values())o.online=false;
   renderOffers();
@@ -115,6 +118,7 @@ async function leaveServer() {
 }
 
 const handlers = {
+  removed(){leaveServer().then(()=>{$('error').textContent='Removed by the host'})},
   welcome(e) {
     clearTimeout(retryTimer);
     retryTimer = null;
@@ -142,7 +146,14 @@ const handlers = {
     history[e.channel]=[...e.messages.filter(m=>!seen.has(m.id)),...current].slice(-10000);
     if(channel===e.channel)showRows(history[channel]);
   },
-  users(e) { users = e.users; syncPeers(); render(); },
+  users(e) {
+    const before=users.find(u=>u.id===me)?.voice;
+    users=e.users;
+    const after=users.find(u=>u.id===me)?.voice;
+    if(before&&!after&&wantedVoice)leaveVoice();
+    if(before!==after&&screenStream)stopScreenShare();
+    syncPeers();render();
+  },
   chat(e) {
     const rows=history[e.channel];
     if(rows.some(m=>m.id===e.message.id))return;
@@ -267,9 +278,8 @@ function syncPeers() {
   for (const [id, info] of wanted) if (!peers.has(id)) createPeer(id, info);
 }
 
-// allowAnyRoute exists only in the automated test; the real preload never defines it.
-const routeOk = (candidate) => !!window.api.allowAnyRoute || ice.allowedCandidate(candidate);
-const safeDescription = ({ type, sdp }) => ({ type, sdp: window.api.allowAnyRoute ? sdp : ice.cleanSdp(sdp) });
+const routeOk = ice.allowedCandidate;
+const safeDescription = ({type,sdp})=>({type,sdp:ice.cleanSdp(sdp)});
 
 function createPeer(id, { key, offer }) {
   const pc = new RTCPeerConnection({ iceServers: [] }); // no STUN/TURN: Tailscale handles NAT
@@ -310,7 +320,8 @@ function createPeer(id, { key, offer }) {
     const stream = new MediaStream([track]);
     player.srcObject = stream;
     player.muted = deafened;
-    player.volume = settings.volumes[users.find((u) => u.id === id)?.name] ?? 1;
+    const userName=users.find((u)=>u.id===id)?.name;
+    player.volume=Object.hasOwn(settings.volumes,userName)?settings.volumes[userName]:1;
     if (settings.speaker) player.setSinkId?.(settings.speaker).catch(console.warn);
     peer.source = audio.ctx.createMediaStreamSource(stream);
     peer.analyser = audio.ctx.createAnalyser();
@@ -455,11 +466,21 @@ function applyMute() {
 
 let soundContext,soundTimer;
 function beep(frequency) {
+  const pack=window.soundPack;
+  if(pack?.name==='silent')return;
+  const kind=[260,520].includes(frequency)?'deafen':'mute';
+  const volume=kind==='deafen'?pack?.deafenVolume:window.soundVolume;
+  if(pack?.[kind]){
+    const sound=new Audio(pack[kind]);
+    sound.volume=volume??.55;
+    sound.play().catch(console.warn);return;
+  }
+  if(pack?.name==='soft')frequency*=.72;
   const ctx = soundContext??=new AudioContext();
   clearTimeout(soundTimer);
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
-  gain.gain.value = 0.14*(window.soundVolume??.55);
+  gain.gain.value = 0.14*(volume??.55);
   osc.frequency.value = frequency;
   osc.connect(gain).connect(ctx.destination);
   osc.start();
@@ -563,7 +584,15 @@ function addMessage(m) {
   const author = el('b', '', m.name);
   author.title = m.login ? `Tailscale account: ${m.login}` : '';
   head.append(author, el('span', 'dim', new Date(m.at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })));
-  if (m.text) {
+  const themeCard=window.decodeTheme(m.text);
+  if(themeCard){
+    const button=el('button','themeCard','Preview theme');
+    button.onclick=()=>window.previewTheme(themeCard);
+    for(const k of ['accent','base','side','accent2']){
+      const dot=el('span');dot.style.backgroundColor=themeCard[k];button.append(dot);
+    }
+    body.append(button);
+  }else if (m.text) {
     const text = el('p');
     for (const part of m.text.split(/(https?:\/\/\S+)/)) {
       if (/^https?:\/\//.test(part)) {

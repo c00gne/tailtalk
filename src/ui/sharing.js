@@ -36,7 +36,7 @@ function openShare(files){
   $('shareDialog').showModal();
 }
 async function offerFiles(folder){
-  const opts={folder,channel,minutes:Number($('expiry').value),limit:Number($('limit').value),allow:logins($('allowed')),ask:$('ask').checked};
+  const opts={folder,channel,remember:$('rememberOffer').checked,minutes:Number($('expiry').value),limit:Number($('limit').value),allow:logins($('allowed')),ask:$('ask').checked};
   const files=dropped;
   $('shareDialog').close();
   try{await (files?api.drop(files,opts):api.share(opts))}catch(err){notice(err)}

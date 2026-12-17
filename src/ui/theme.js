@@ -3,6 +3,7 @@
   const byId = (id) => document.getElementById(id);
   const DEFAULT = {
     base:'#0e202e',side:'#102939',rail:'#091721',text:'#edf8ff',accent:'#68e4c4',accent2:'#586ddb',middle:'#315178',
+    mica:false,status:'',nameColor:'#68e4c4',family:'',sounds:'classic',muteSound:'',deafenSound:'',deafenVolume:55,avatar:'',
     quality:'off',refraction:5,thickness:2,tint:12,saturation:130,highlight:15,edgeLight:15,noise:2,
     chatSize:15,sidebarWidth:260,memberWidth:210,sound:55,style:'flat',motion:'none',auto:false,
     glassSidebar:true,glassChat:true,glassHeader:false,glassComposer:false,glassDialogs:false,glassButtons:false,
@@ -31,8 +32,10 @@
   const RANGES = { blur: [0, 30], dim: [0, 90], opacity: [20, 100], gap: [0, 20], radius: [0, 24], size: [12, 18] };
 
   const bounds={refraction:[0,28],thickness:[0,8],tint:[0,45],saturation:[50,220],highlight:[0,45],edgeLight:[0,65],noise:[0,12]};
-  Object.assign(RANGES,bounds,{chatSize:[12,24],sidebarWidth:[230,350],memberWidth:[160,300],sound:[0,100]});
-  const choices={quality:['off','lite','full'],motion:['none','flow','aurora'],style:['flat','compact','irc','bubbles']};
+  Object.assign(RANGES,bounds,{deafenVolume:[0,100],chatSize:[12,24],sidebarWidth:[230,350],memberWidth:[160,300],sound:[0,100]});
+  const families=['Segoe UI','Arial','Calibri','Cambria','Consolas','Courier New','Georgia','Impact','Tahoma','Trebuchet MS','Verdana','Cascadia Code','Times New Roman','Segoe UI Variable','Bahnschrift'];
+  for(const name of families)byId('fontList').append(new Option(name,name));
+  const choices={family:['',...families],sounds:['classic','soft','silent'],quality:['off','lite','full'],motion:['none','flow','aurora'],style:['flat','compact','irc','bubbles']};
   const panels={Sidebar:'#sidebar,#members',Chat:'#chat',Header:'.chatHeader',Composer:'#composer',Dialogs:'dialog,.card',Buttons:'button.primary'};
   for(const key of [...Object.keys(bounds),...Object.keys(panels).map(k=>'glass'+k)]){
     const row=document.createElement('label'),field=document.createElement('input');
@@ -52,7 +55,10 @@
     for (const [key, fallback] of Object.entries(DEFAULT)) {
       const value = input?.[key];
       if (value === undefined) continue;
-      if(choices[key]){if(choices[key].includes(value))out[key]=value;}
+      if(key==='status'){if(typeof value==='string')out[key]=value.slice(0,64)}
+      else if(key==='avatar'){if(validImage(value)&&value.length<50000)out[key]=value}
+      else if(key.endsWith('Sound')){if(typeof value==='string'&&value.length<=400000&&/^data:audio\/(mpeg|wav|x-wav);base64,[a-zA-Z0-9+/=]+$/.test(value))out[key]=value}
+      else if(choices[key]){if(choices[key].includes(value))out[key]=value;}
       else if (typeof fallback === 'boolean') out[key] = value === true;
       else if (RANGES[key]) {
         const [min, max] = RANGES[key];
@@ -101,6 +107,10 @@
     if([theme.base,theme.side,theme.rail].some(bg=>contrast(theme.text,bg)<4.5)){
       for(const key of ['base','side','rail','text'])set('--'+key,DEFAULT[key]);
     }
+    if(navigator.platform.startsWith('Win')){
+      document.body.classList.add('overlay');
+      api.chrome({color:root.style.getPropertyValue('--rail'),symbolColor:root.style.getPropertyValue('--text'),mica:theme.mica}).catch(console.warn);
+    }
     const quality=low?'off':(onBattery||slow||reduced.matches)&&theme.quality==='full'?'lite':theme.quality;
     root.dataset.quality=quality;
     root.dataset.motion=low||slow||onBattery||reduced.matches?'none':theme.motion;
@@ -119,7 +129,13 @@
     for (const key of ['gap', 'radius', 'size']) set(`--${key}`, `${theme[key]}px`);
     set('--blur', image ? `${theme.blur}px` : '0px');
     set('--dim-amount', image || theme.gradient ? theme.dim / 100 : 0);
-    set('--font', FONTS[theme.font]);
+    set('--font', theme.family?'"'+theme.family+'",system-ui':FONTS[theme.font]);
+    byId('myAvatar').style.setProperty('--image',theme.avatar?'url("'+theme.avatar+'")':'none');
+    byId('myAvatar').classList.toggle('hasPhoto',!!theme.avatar);
+    byId('myName').style.color=contrast(theme.nameColor,theme.rail)>=4.5?theme.nameColor:'var(--text)';
+    byId('myName').title=theme.status;
+    byId('myName').dataset.status=theme.status;
+    window.soundPack={name:theme.sounds,mute:theme.muteSound,deafen:theme.deafenSound,deafenVolume:theme.deafenVolume/100};
     document.body.classList.toggle('compact', theme.compact||theme.style==='compact'||theme.style==='irc');
     document.body.classList.toggle('flip', theme.flip);
     document.body.classList.toggle('no-members', !theme.members);
@@ -148,9 +164,9 @@
   const update = () => { fill(); apply(); save(); };
 
   // Shrink photos so a 4K wallpaper does not sit in memory at full size.
-  async function shrink(file) {
+  async function shrink(file,maximum=1920) {
     const bitmap = await createImageBitmap(file);
-    const scale = Math.min(1, 1920 / Math.max(bitmap.width, bitmap.height));
+    const scale = Math.min(1, maximum / Math.max(bitmap.width, bitmap.height));
     const canvas = document.createElement('canvas');
     canvas.width = Math.round(bitmap.width * scale);
     canvas.height = Math.round(bitmap.height * scale);
@@ -215,9 +231,67 @@
   document.querySelectorAll('button.openTheme').forEach((b) => { b.onclick = () => { byId('themeEditor').hidden = false; }; });
   byId('closeTheme').onclick = () => { byId('themeEditor').hidden = true; };
   addEventListener('keydown', (e) => {
-    if (e.ctrlKey && e.shiftKey && e.key === 'Backspace') { theme = { ...DEFAULT }; image = null; update(); }
+    if (e.ctrlKey && e.shiftKey && e.key === 'Backspace') byId('resetTheme').click();
   });
 
+  byId('avatarImage').onchange=async e=>{
+    if(!e.target.files.length)return;
+    try{const photo=await shrink(e.target.files[0],96);remember();theme.avatar=photo;update()}
+    catch{byId('themeError').textContent='Invalid avatar'}
+  };
+  for(const key of ['muteSound','deafenSound'])byId(key).onchange=e=>{
+    const f=e.target.files[0];
+    if(!f||f.size>290000)return byId('themeError').textContent='Choose audio below 290 KB';
+    const reader=new FileReader();
+    reader.onload=()=>{remember();theme=sanitize({...theme,[key]:reader.result});update()};
+    reader.readAsDataURL(f);
+  };
+  const sharedKeys=['base','side','rail','text','accent','accent2','middle','style','gradient','gap','radius'];
+  const prefix='Tailtalk theme v2 ';
+  byId('themeSend').onclick=()=>{
+    if(!me)return byId('themeError').textContent='Join a server first';
+    $('message').value=prefix+JSON.stringify(Object.fromEntries(sharedKeys.map(k=>[k,theme[k]])));
+    $('composer').requestSubmit();
+    byId('themeEditor').hidden=true;
+  };
+  window.decodeTheme=text=>{
+    if(!text.startsWith(prefix))return null;
+    try{
+      const data=JSON.parse(text.slice(prefix.length));
+      const clean=sanitize(data);
+      return Object.keys(data).length===sharedKeys.length&&sharedKeys.every(k=>clean[k]===data[k])?data:null;
+    }catch{return null}
+  };
+  window.previewTheme=data=>{
+    const original=theme;
+    const modal=byId('themePreview');
+    theme=sanitize({...theme,...data,auto:false});apply();
+    byId('themeAccept').onclick=()=>modal.close('apply');
+    byId('themeRevert').onclick=()=>modal.close('revert');
+    modal.returnValue='';
+    modal.onclose=()=>{if(modal.returnValue!=='apply')theme=original;else undo.push({theme:original,image});update()};
+    modal.showModal();
+  };
+  for(const [id,key] of [['sidebar','sidebarWidth'],['members','memberWidth']]){
+    const panel=byId(id);
+    panel.addEventListener('pointerdown',e=>{
+      const r=panel.getBoundingClientRect(),left=(id==='sidebar')===theme.flip;
+      if(Math.abs(e.clientX-(left?r.left:r.right))>8||e.button!==0)return;
+      remember();panel.setPointerCapture(e.pointerId);
+      panel.onpointermove=ev=>{
+        theme=sanitize({...theme,[key]:Math.round(left?r.right-ev.clientX:ev.clientX-r.left)});
+        apply();
+      };
+      panel.onlostpointercapture=()=>{panel.onpointermove=null;update()};
+    });
+  }
+  byId('serverName').draggable=true;
+  byId('serverName').ondragstart=e=>e.dataTransfer.setData('application/x-tailtalk-panel','sidebar');
+  document.addEventListener('drop',e=>{
+    if(e.dataTransfer.getData('application/x-tailtalk-panel')==='sidebar'){
+      e.preventDefault();remember();theme.flip=e.clientX>innerWidth/2;update();
+    }
+  });
   const profiles=new Map();
   const saved=read('profiles');
   if(Array.isArray(saved))for(const pair of saved.slice(0,12)){
@@ -264,13 +338,28 @@
   system.onchange=reduced.onchange=apply;
   api.self().then(s=>{low=s.lowMemory||s.software;apply()});
   navigator.getBattery?.().then(b=>{b.onchargingchange=()=>{onBattery=!b.charging;apply()};b.onchargingchange()});
-  let previous=0,drops=0;
+  let lastFrame=0,stutters=0,watching=false;
+  function sampleFrame(now){
+    if(document.hidden||document.documentElement.dataset.quality!=='full'){watching=false;lastFrame=0;return}
+    if(lastFrame&&now-lastFrame>34)stutters++;else stutters=Math.max(0,stutters-1);
+    lastFrame=now;
+    if(stutters>=10){slow=true;watching=false;apply();return}
+    requestAnimationFrame(sampleFrame);
+  }
+  function watch(){
+    if(!watching&&!document.hidden&&document.documentElement.dataset.quality==='full'){
+      watching=true;requestAnimationFrame(sampleFrame);
+    }
+  }
+  new MutationObserver(watch).observe(document.documentElement,{attributes:true,attributeFilter:['data-quality']});
+  document.addEventListener('visibilitychange',watch);
+  let previous=0;
   document.addEventListener('pointermove',e=>{
     if(document.documentElement.dataset.quality!=='full'||document.hidden)return;
     const now=performance.now(),dt=now-previous;
     if(dt<16)return;
     previous=now;
-    if(dt>40&&dt<200){if(++drops>20){slow=true;apply()}}else drops=0;
+
     document.documentElement.style.setProperty('--x',e.clientX+'px');
     document.documentElement.style.setProperty('--y',e.clientY+'px');
   });
