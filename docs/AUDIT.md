@@ -35,10 +35,21 @@ Clean npm ci, Node 24.14.1, Electron 45.7.0. All eight original tests passed (21
 
 |Metric|1.2.0|2.0|
 |---|---:|---:|
-|Ready, ms|978|pending|
-|Idle private MiB|90.59|pending|
-|Idle CPU %|0.024|pending|
-|5000 messages, ms|5462.9|pending|
-|2 remote peers MiB / CPU %|538.41 / 1.17|pending|
-|4 remote peers MiB / CPU %|542.59 / 0.93|pending|
-|Portable bytes|110491316|pending|
+|Ready, ms|978|352|
+|Idle private MiB|90.59|94.43|
+|Idle CPU %|0.024|0.040|
+|5000 messages, ms|5462.9|10.8|
+|2 remote peers MiB / CPU %|538.41 / 1.17|146.46 / 0.51|
+|4 remote peers MiB / CPU %|542.59 / 0.93|149.18 / 0.68|
+|Portable bytes|110491316|103149138|
+
+### Additional measurements and caveats
+
+- The final CPU calculation compares cumulative CPU time on surviving Electron PIDs, divided by elapsed time and logical processor count. The initial benchmark summed Electron CPU percentages. A negative Electron sample led to the revised method, so small changes in CPU are not comparable.
+- Low memory mode measured 238 ms to ready, 75.40 MiB idle, 0.018% CPU, 10.4 ms for the list, 113.50 MiB with two peers and 122.33 MiB with four. The fresh-profile launch is a development Electron launch, not a cold boot of the self-extracting portable executable.
+- The 10,000-row script observed 165 requestAnimationFrame callbacks per second and 31 mounted rows over 180 frames. This is a scheduling measurement at this display refresh rate. It does not measure physical presentation or prove a sustained frame rate.
+- After garbage collection, microphone open/close cycling changed live JS heap from 2,413,408 to 2,453,404 bytes over 100 cycles. This is not a full network call heap snapshot comparison.
+- A 128 MiB source sent through the encoder and receiver in a single Node process reached an additional 52.65 MiB RSS before buffer reuse and 4.88 MiB afterward. The transfer harness excludes HTTP and relay overhead. The 50 GiB sparse test seeks to the tail and verifies the last block.
+- 19 Node tests and a two-instance Electron flow cover chat, deletion, microphone, mute, PC offer, download, revocation, appearance preview, host UI, language choice and damaged settings. Screen video reached the second local instance. These tests substitute loopback for the chat host, Tailscale identity fixtures and fake microphone devices. Production ICE filtering remained enabled.
+- All High findings above have implementation changes. No independent penetration test or external validation was performed. The relay is a trusted intermediary for content and requester identity. Restricted shares require explicit relay consent. Reconnect deduplication is bounded by the current history and verified account. The queue is in memory only. Do not treat this build as exactly-once durable messaging.
+- No runtime dependency was added. Playwright Core is development-only. Windows signed distribution, accessibility on assistive devices, full language coverage, independent machine trials and the long-duration checklist remain open.

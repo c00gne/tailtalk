@@ -1,61 +1,53 @@
-# Tailtalk
+# Tailtalk 2.0
 
-Voice and text chat between the computers on your Tailscale network.
+A portable Windows chat app for small groups on Tailscale. Text and optional uploads live on the host. Voice, screen video and direct file transfers travel between devices.
 
-## Install (everyone who wants to talk)
-1. Install Tailscale and sign in. Friends must be in your tailnet, or you share your machine with them
-   (Tailscale admin console -> Machines -> Share).
-2. Download `Tailtalk-1.2.0-win-x64.exe` from the GitHub Actions build artifact or a GitHub Release.
-3. Run the `.exe`. No batch file or Node.js install is needed for friends.
+![Tailtalk chat with two test users](docs/Tailtalk.png)
 
-## Developer setup
-Install Node.js 22, then run `npm ci`, `npm start` for development, or `npm run dist` to build a portable Windows `.exe` in `dist/`.
-GitHub Actions audits dependencies, runs the server tests, and builds the `.exe` for pushes, pull requests, and manual runs. Push a version tag such as `v1.2.0` to also publish a GitHub Release.
+## Start a session
 
-## Use
-- One person clicks **Host a server on this computer**. Allow it if Windows Firewall asks.
-- Others click the server in the list, or type the host's Tailscale IP and press Join.
-- Click a voice channel to talk.
-- Ctrl+Shift+M mutes, Ctrl+Shift+D deafens, also while you are in a game. Change them under the gear button.
-- Use **＋** beside the message box to send a photo or file (up to 100 MB). Files are stored on the host computer in a dedicated `Tailtalk Shared` subfolder inside the selected folder. Server members can download them from the chat; images up to 8 MB can be previewed inline.
-- Join a voice channel and click **Share screen** to stream a selected screen or window to people in that channel. Screen audio is not included; stop sharing from the voice panel.
-- Use **Delete** on your own messages to remove them for everyone.
+1. Install Tailscale, sign in and allow your friends to reach your machine. Tailtalk needs a running Tailscale client. It bundles Electron and requires no separate Node.js installation for users.
+2. Run `Tailtalk-2.0.0-win-x64.exe` from the 2.0 Windows build. Use the same major version on all computers. The executable is unsigned.
+3. Choose a language, a name and a microphone. The host sets a password and clicks **Host a server on this computer**. Guests select the discovered server or enter its Tailscale address or MagicDNS name.
+4. Join a voice channel. Ctrl+Shift+M mutes and Ctrl+Shift+D deafens. Change these shortcuts in settings. **Share screen** sends the selected screen or window without desktop audio. Changing rooms or leaving stops capture.
 
-## Customize
-Click 🎨: presets, colours, gradient or photo background, blur, panel opacity, gaps, corners, font,
-layout, custom CSS, and theme export/import. Ctrl+Shift+Backspace resets the look.
+## Files
 
-## Security
-- Traffic between computers is encrypted by Tailscale (WireGuard); voice is also encrypted by WebRTC.
-- Voice candidates are filtered to Tailscale addresses, both outgoing and incoming.
-- The server rejects requests that do not come from the app (custom header, no browser requests).
-- Keep everyone on a current build to avoid protocol differences.
-- After the first `npm install`, keep `package-lock.json` and use `npm ci` to get the same versions again.
-- Set a server password when hosting. Five wrong tries block that address for a minute.
-- The member list shows each person's Tailscale account (needs the tailscale CLI on the host).
-- The host can read all text chat, and history is stored unencrypted on the host.
-- The app has no third-party runtime libraries. Electron and the build toolchain are pinned in package.json and checked with `npm audit` in CI. Dependabot checks for dependency and GitHub Actions updates weekly.
+Use **+** or drag items onto chat. **Send from my PC** creates a temporary offer. The card includes metadata and may include a small image preview. No file contents are uploaded in advance. The sender must stay online. Choose allowed Tailscale logins, expiry, an optional confirmation and a count limit. Zero means unlimited. Use **My shares** to stop a transfer or revoke an offer. Downloads require a verified Tailscale login.
 
-## Memory
-Electron apps are not tiny. Photos are shrunk to 1920 px, and "Low memory mode" in settings turns off
-the GPU process (blur may then use more CPU). Check real usage in Task Manager.
+The direct listener uses TCP 47801 only during active offers. If the sender cannot accept a connection the transfer can run via the host. The host forwards bytes without writing a file and can read them. For restricted shares this requires separate sender consent. Only use hosts you trust. Direct and relay transfers use short-lived grants. SHA-256 checks each 256 KiB block for corruption. This does not authenticate content against a malicious relay.
 
-## Single .exe
-`npm run dist` creates a portable .exe in `dist/`.
+Downloads use a temporary file or directory. Resume a paused transfer from **My shares** after reconnecting within the same app session. Restarting the app ends partial transfers. Restoring an offer after restart is opt-in and requires confirmation. Offers with download limits are session-only. Folder manifests contain up to 2,048 files, 24 path segments and 256 KiB of metadata. Empty directories are omitted. Links, junctions and special names are refused. The destination must support Windows zone information.
 
-## How it works
-- The host runs a small server on port 47800, bound to its Tailscale IP only.
-- Text goes through the host. Voice goes directly between members (WebRTC), over Tailscale addresses only.
-- Without a password, anyone who can reach port 47800 on the host through Tailscale can join.
-- Chat history (last 200 messages per channel) is saved on the host.
+**Upload to host** keeps a copy in the host's Tailtalk Shared folder, available while the sender is offline. Limit 100 MiB per file, 1 GiB per host and 8 MiB for an inline photo preview. Everyone in the server can download hosted attachments. Deleting a message also removes its hosted attachment. Verified account ownership survives reconnects. Old messages without a login remain bound to their original session.
 
-## Limits
-- When the host closes the app, the server is gone.
-- Voice is a mesh, so it suits small groups (about 2-8 people).
-- No push-to-talk. File attachments are limited to 100 MB each; shared storage is capped at 1 GB per host.
-- If a hotkey does nothing in a game that runs as administrator, run Tailtalk as administrator too.
-- A global hotkey is taken over from other programs while Tailtalk is open.
+## Privacy and customization
 
-## If something fails
-- Nobody can join: check `tailscale ping <host>` and the firewall on the host (TCP 47800).
-- Joined, but voice shows 0/1 peers: allow Tailtalk/Electron through the firewall (UDP) on both computers.
+The host listens on its Tailscale IP on TCP 47800. WebRTC uses UDP with Tailscale ICE filtering. Tailnet access policy and Windows Firewall must allow the traffic. Hosts can restrict membership, ban logins, kick users and restrict posting or voice membership by channel. Text channels are readable by all members. Without a password or allow-list anyone with network access can join. Five failed password attempts block the address for one minute.
+
+Host controls can encrypt local chat history using OS protection. Hosted files remain unencrypted on disk. The server retains the last 200 messages per channel and sends pages of 50. The host sees chat, including live traffic. [Threat model](docs/SECURITY.md)
+
+Open the palette icon for themes, layout, glass, backgrounds, appearance profiles, local avatar and sound controls. Ctrl+Shift+Backspace resets the appearance. Drag the server name to switch sides and drag the inside panel edge to resize. Sharing colours in chat excludes personal images, sounds and CSS. Exported JSON includes local customization, so review it before sharing.
+
+## Upgrading from 1.2
+
+Close the old app and keep a backup of its user data and attachment folder. Use the existing Windows account. The same application name, settings storage, wallpaper and history paths are used. Invalid JSON history is copied aside. Legacy custom CSS is kept but only safe message typography is applied. Turn off history encryption before returning to an older version. Never open encrypted history with 1.2.
+
+## Development
+
+Use Node.js 24 and run `npm ci`, `npm run prepare:electron`, then `npm start`. Playwright Core is a development dependency that drives the existing Electron binary without an extra browser install. No new runtime package is needed.
+
+|Command|Purpose|
+|---|---|
+|`npm run lint`|Check syntax, HTML identifiers and renderer conventions|
+|`npm test`|Run protocol, history, file, server and fault tests|
+|`npm run desktop`|Run two isolated Electron instances with simulated identity and microphone|
+|`node test/desktop-run.cjs screen`|Exercise window video where a Tailscale ICE route is available|
+|`npm run bench`|Measure startup, chat and calls. Append `-- low` for low memory mode|
+|`node test/desktop-run.cjs scroll`|Scroll 10,000 synthetic rows|
+|`node test/desktop-run.cjs leaks`|Cycle microphone capture 100 times|
+|`node test/measure-transfer.cjs`|Measure file processing memory in one Node process|
+|`npm run dist`|Build the Windows portable executable in dist|
+|`node test/portable.cjs`|Check the portable window opens, responds and exits|
+
+GitHub Actions runs checks, builds the executable and uploads it. A version tag starting with v also publishes a release. See [audit](docs/AUDIT.md), [manual checks](docs/CHECKLIST.md), [changelog](CHANGELOG.md) and [future options](docs/ROADMAP.md).
