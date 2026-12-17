@@ -121,3 +121,11 @@ dialog::backdrop{background:#000a}
 .no-rail .headerButtons{display:flex}
 .flip #themeEditor{right:auto;left:0}
 .msg a{color:color-mix(in srgb,var(--accent),var(--text) 25%)}
+.chatHeader{gap:8px}.chatHeader span{margin-right:auto}.chatHeader button{font-size:12px}
+#offers{max-height:24vh;overflow:auto;flex:none}
+.offer{display:flex;align-items:center;gap:12px;margin:6px 12px;padding:10px;background:var(--input);border-radius:var(--radius)}
+.offer img{width:64px;height:48px;object-fit:cover;border-radius:8px}.offer button{margin-left:auto;background:var(--accent);color:var(--on-accent)}
+.task{padding:10px;margin-bottom:10px;background:var(--rail);border-radius:var(--radius);overflow-wrap:anywhere}
+.task button{margin:8px 6px 0 0;text-transform:capitalize}progress{width:100%;accent-color:var(--accent)}
+#tasks:empty:after{content:"No active transfers";display:block;padding:18px 0}
+

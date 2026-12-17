@@ -55,7 +55,8 @@
     </aside>
 
     <section id="chat">
-      <header id="channelName"></header>
+      <header class="chatHeader"><span id="channelName"></span><button id="manage">My shares</button><button id="access">Host controls</button></header>
+      <div id="offers" hidden></div>
       <div id="streams" class="streams" hidden></div>
       <div id="messages" class="scroll"></div>
       <div id="chatNotice" role="status"></div>
@@ -65,6 +66,26 @@
     <aside id="members" class="scroll"></aside>
   </main>
 
+  <dialog id="shareDialog" aria-labelledby="shareTitle">
+    <h2 id="shareTitle">Send from my PC</h2>
+    <p class="dim">Available while you’re online. If a direct connection fails, the host forwards the stream.</p>
+    <label>Allowed Tailscale logins <input id="allowed" placeholder="Everyone, or comma-separated logins"></label>
+    <div class="row"><label>Expiry in minutes <input id="expiry" type="number" min="0" max="525600" value="60"></label>
+    <label>Download limit <input id="limit" type="number" min="0" max="10000" value="0"></label></div>
+    <p class="dim">Zero means unlimited.</p>
+    <label class="check"><input type="checkbox" id="ask"> Ask me before each download</label>
+    <div class="row"><button id="sendPC" class="primary">Choose files</button><button id="sendFolder">Choose folder</button></div>
+    <hr><button id="sendHost">Upload to host · 100 MB</button>
+    <p class="dim">Available while you’re offline. Everyone on this server can download it.</p>
+    <button data-close>Cancel</button>
+  </dialog>
+  <dialog id="jobs" aria-labelledby="jobsTitle"><h2 id="jobsTitle">My shares</h2><div id="tasks"></div><button id="stopAll">Stop all offers</button> <button data-close>Done</button></dialog>
+  <dialog id="rights" aria-labelledby="rightsTitle"><h2 id="rightsTitle">Host controls</h2>
+    <p class="dim">Enter comma-separated Tailscale logins. Empty lists allow everyone. Channel lists control sending and joining voice.</p>
+    <label>Allow-list <input id="allowList"></label><label>Banned <input id="banList"></label>
+    <div id="channelRules"></div><label class="check"><input type="checkbox" id="encrypt"> Encrypt local chat history</label>
+    <div id="kickList"></div><button id="saveRights" class="primary">Save</button> <button data-close>Cancel</button>
+  </dialog>
   <dialog id="settings">
     <h2>Voice settings</h2>
     <label>Microphone <select id="mic"></select></label>
@@ -131,5 +152,6 @@
   <script src="theme-safe.js"></script>
   <script src="theme.js"></script>
   <script src="app.js"></script>
+  <script src="sharing.js"></script>
 </body>
 </html>

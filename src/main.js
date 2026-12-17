@@ -1,4 +1,4 @@
-const { app, BrowserWindow, globalShortcut, ipcMain, protocol, net, session, shell, Menu, dialog, desktopCapturer, safeStorage } = require('electron');
+const { app, BrowserWindow, globalShortcut, ipcMain, protocol, net, session, shell, Menu, dialog, desktopCapturer, safeStorage, nativeImage } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -48,6 +48,26 @@ app.commandLine.appendSwitch('js-flags', '--max-old-space-size=192');
 let win = null;
 let server = null;
 let client = null;
+let sharing,sharingHost,sessionEpoch=0;
+function transfer(data){toUI('transfer',data)}
+const options=v=>P.keys(v,['channel','minutes','limit','allow','ask','folder'])&&P.channel(v.channel)&&P.n(v.minutes,525600)&&P.n(v.limit,10000)&&list(v.allow)&&typeof v.ask==='boolean'&&typeof v.folder==='boolean';
+Object.assign(validators,{
+  share:options,receive:P.id,
+  transfer:v=>P.keys(v,['action','id'])&&['all','stop','revoke','resume','cancel','pause'].includes(v.action)&&(v.action==='all'||P.id(v.id))
+});
+function makeShares(address){
+  return require('./shares').shares({address,identify:tailscale.whois,client:()=>client,notify:transfer,
+    confirm:async(login,name)=>(await dialog.showMessageBox(win,{message:login+' requests '+name,buttons:['Deny','Allow once'],defaultId:0})).response===1,
+    thumbnail:async file=>{
+      const thumb=await nativeImage.createThumbnailFromPath(file,{width:120,height:90}).catch(()=>null);
+      return thumb?'data:image/jpeg;base64,'+thumb.toJPEG(65).toString('base64'):null;
+    }});
+}
+async function confirmSave(name,folder=false){
+  if(folder||/\.(exe|com|bat|cmd|msi|ps1|scr|vbs|js|lnk|url|hta|reg|jar|dll|cpl|wsf|iso)$/i.test(name))
+    return (await dialog.showMessageBox(win,{type:'warning',message:'This download may contain executable code. Save only from trusted senders.',buttons:['Cancel','Save'],defaultId:0})).response===1;
+  return true;
+}
 let sharedDir = path.join(app.getPath('userData'), 'Tailtalk Shared');
 try { sharedDir = fs.readFileSync(path.join(app.getPath('userData'), 'shared-dir.txt'), 'utf8').trim() || sharedDir; } catch { /* first run */ }
 let screenSources = new Map();
@@ -78,6 +98,8 @@ const handle = (channel, fn) => ipcMain.handle(channel, (e, arg) => {
 });
 
 function disconnect() {
+  sessionEpoch++;
+  sharing?.offline();
   client?.close();
   client = null;
 }
@@ -121,20 +143,47 @@ handle('host', async (password) => {
 
 handle('connect', async ({ host, name, password }) => {
   disconnect();
-  const ip = await tailscale.resolveHost(String(host).trim());
+  const currentEpoch=sessionEpoch;
+  const [ip,address]=await Promise.all([tailscale.resolveHost(String(host).trim()),tailscale.selfIP()]);
+  if(currentEpoch!==sessionEpoch)return;
+  if(sharingHost!==ip||!sharing){sharing?.close();sharing=makeShares(address);sharingHost=ip}
   const current = client = connect({
     ip, port: PORT, name: String(name), password: String(password || ''),
-    onEvent: (event) => toUI('event', event),
-    onClose: (reason) => { if(current!==client)return;client = null; toUI('closed', reason); },
+    onEvent: event=>{
+      if(current!==client)return;
+      sharing.event(event).catch(()=>transfer({type:'error',error:'Transfer interrupted or declined'}));
+      if(!['ask','grant','offer','revoke','relay'].includes(event.type))toUI('event',event);
+    },
+    onClose: (reason) => { if(current!==client)return;sharing.offline();client = null; toUI('closed', reason); },
   });
 });
 
 handle('disconnect', async () => {
+  sharing?.close();sharing=null;
   disconnect();
   await server?.close();
   server = null;
 });
 
+handle('share',async opts=>{
+  const selected=sharing;
+  const result=await dialog.showOpenDialog(win,{properties:[opts.folder?'openDirectory':'openFile','multiSelections']});
+  if(!result.canceled&&selected&&sharing===selected)for(const file of result.filePaths.slice(0,32))await selected.add(file,opts);
+});
+ipcMain.handle('drop',async(e,paths,opts)=>{
+  if(!ours(e)||!options(opts)||!Array.isArray(paths)||!paths.length||paths.length>32||!paths.every(f=>P.str(f,4096)&&path.isAbsolute(f)))throw Error('Invalid drop');
+  const selected=sharing;
+  if(selected&&(await dialog.showMessageBox(win,{message:'Share these paths in '+opts.channel+'?',detail:paths.join('\n'),buttons:['Cancel','Share'],defaultId:0})).response===1&&selected===sharing)
+    for(const f of paths)await selected.add(f,opts);
+});
+handle('receive',async id=>{
+  const selected=sharing;
+  const offer=selected?.card(id);
+  if(!offer||!await confirmSave(offer.name,offer.folder))return;
+  const result=offer.folder?await dialog.showOpenDialog(win,{properties:['openDirectory','createDirectory']}):await dialog.showSaveDialog(win,{defaultPath:offer.name});
+  if(!result.canceled&&selected===sharing)await selected.download(id,offer.folder?path.join(result.filePaths[0],offer.name):result.filePath);
+});
+handle('transfer',v=>sharing?.control(v));
 handle('getShareFolder', async () => sharedDir);
 handle('shareFolder', async () => {
   const choice = await dialog.showOpenDialog(win, { title: 'Choose where shared files are stored', properties: ['openDirectory', 'createDirectory'] });
@@ -174,8 +223,7 @@ handle('uploadFile', async (file) => {
 
 handle('downloadFile', async ({ id, name }) => {
   if (!client) throw new Error('Not connected to a server');
-  if(/\.(exe|com|bat|cmd|msi|ps1|scr|vbs|js|lnk|url|hta|reg|jar|dll|cpl|wsf|iso)$/i.test(name)
-    && (await dialog.showMessageBox(win,{type:'warning',message:'This type of file may run code. Save it only if you trust the sender.',buttons:['Cancel','Save'],defaultId:0})).response!==1)return false;
+  if(!await confirmSave(name))return false;
   const choice = await dialog.showSaveDialog(win, { title: 'Save shared file', defaultPath: path.basename(name || 'download') });
   if (choice.canceled || !choice.filePath) return false;
   await client.downloadFile(String(id), choice.filePath);
@@ -260,6 +308,7 @@ app.whenReady().then(() => {
 
 app.on('will-quit', () => globalShortcut.unregisterAll());
 app.on('window-all-closed', async () => {
+  sharing?.close();
   disconnect();
   await server?.close();
   app.quit();

@@ -10,6 +10,7 @@ const MAX_FILE_BYTES = 100 * 1024 * 1024;
 const PREVIEW_BYTES = 8 * 1024 * 1024;
 const MIME_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp', '.avif': 'image/avif' };
 
+const {mark,space}=require('./transfer');
 const P=require('./protocol');
 const HEADERS = { 'x-tailtalk-version':'2', 'x-tailtalk-client': '1' };
 
@@ -125,8 +126,10 @@ function connect({ ip, port, name, password = '', onEvent, onClose }) {
       done(received > MAX_FILE_BYTES ? new Error('File is larger than 100 MB') : null, chunk);
     } });
     try {
+      await space(path.dirname(destination),expected);
       await pipeline(res, cap, fs.createWriteStream(temporary, { flags: 'wx' }));
       if (received !== expected) throw new Error('Download ended before the complete file arrived');
+      await mark(temporary);
       await fs.promises.rename(temporary, destination);
     } catch (err) {
       await fs.promises.rm(temporary, { force: true }).catch(() => {});
@@ -159,6 +162,12 @@ function connect({ ip, port, name, password = '', onEvent, onClose }) {
       pending++;
       queue=queue.then(()=>post(message)).catch(()=>0).finally(()=>pending--);
       return queue;
+    },
+    relay(route,signal,headers={},method='GET'){
+      if(!token||closed)throw Error('Disconnected');
+      const request=http.request({host:ip,port,path:route,method,signal,agent:false,headers:{...HEADERS,...headers,'x-token':token}});
+      request.setTimeout(30000,()=>request.destroy(Error('Relay timed out')));
+      return request;
     },
     uploadFile,
     downloadFile,

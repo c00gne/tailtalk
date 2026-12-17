@@ -65,6 +65,8 @@ function lost(reason) {
   if (!target) return;
   const message = String(reason).replace(/^Error invoking remote method '\w+': (Error: )?/, '');
   if (!wasIn) { target = null; $('error').textContent = message; return; }
+  for(const o of offers.values())o.online=false;
+  renderOffers();
   $('serverName').textContent = 'Reconnecting…';
   clearTimeout(retryTimer);
   retryTimer = setTimeout(() => api.connect({ host: target, name: settings.name, password }).catch((e) => lost(e.message)), 3000);
@@ -77,6 +79,7 @@ async function leaveServer() {
   leaveVoice();
   me = null;
   await api.disconnect();
+  offers.clear();$('tasks').replaceChildren();
   $('app').hidden = true;
   $('login').hidden = false;
   $('error').textContent = '';
@@ -88,6 +91,8 @@ const handlers = {
     clearTimeout(retryTimer);
     retryTimer = null;
     ({ id: me, users, history, textChannels, voiceChannels } = e);
+    offers.clear();
+    api.getPolicy().then(({hosting})=>{$('access').hidden=!hosting});
     $('login').hidden = true;
     $('app').hidden = false;
     $('error').textContent = '';
@@ -549,6 +554,7 @@ function addMessage(m) {
 }
 
 function renderMessages() {
+  renderOffers();
   $('channelName').textContent = `# ${channel}`;
   $('message').placeholder = `Message #${channel}`;
   $('messages').replaceChildren();
@@ -657,7 +663,8 @@ $('composer').onsubmit = (e) => {
   api.send({ type: 'chat', channel, text });
   $('message').value = '';
 };
-$('attachBtn').onclick = async () => {
+$('sendHost').onclick = async () => {
+  $('shareDialog').close();
   if (!me) return $('chatNotice').textContent = 'Join a server before sending files.';
   $('chatNotice').textContent = 'Sending file…';
   try {

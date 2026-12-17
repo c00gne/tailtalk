@@ -27,9 +27,19 @@ function signal(p){
     && (c.usernameFragment==null||str(c.usernameFragment,256));
 }
 const channel = c=>textChannels.includes(c);
+function meta(v){
+  return keys(v,['id','name','size','folder','signature','channel','thumbnail'])&&id(v.id)&&safeName(v.name)&&n(v.size)
+    &&typeof v.folder==='boolean'&&str(v.signature,64,64)&&/^[a-f0-9]+$/.test(v.signature)&&channel(v.channel)
+    && (v.thumbnail===undefined||str(v.thumbnail,36000)&&/^data:image\/jpeg;base64,[a-zA-Z0-9+/=]+$/.test(v.thumbnail));
+}
+const address=v=>isTailscaleIP(v)||v==='127.0.0.1';
 function action(m){
   const has=(...names)=>keys(m,['type',...names]);
   switch(m?.type){
+    case 'offer':return has('offer')&&meta(m.offer);
+    case 'revoke':return has('id')&&id(m.id);
+    case 'grant':return has('to','id','key','request')&&id(m.to)&&id(m.id)&&(m.key===null||id(m.key))&&id(m.request);
+    case 'ask':return has('id','request')&&id(m.id)&&id(m.request);
     case 'chat':return has('channel','text','nonce') && channel(m.channel) && str(m.text,2000) && m.text.trim().length>0 && (!Object.hasOwn(m,'nonce')||id(m.nonce));
     case 'voice':return has('channel') && (m.channel===null||voiceChannels.includes(m.channel));
     case 'state':return has('muted','deafened') && typeof m.muted==='boolean' && typeof m.deafened==='boolean';
@@ -43,6 +53,10 @@ const page = a=>Array.isArray(a) && a.length<=50 && a.every(message);
 function event(e){
   const has=(...names)=>keys(e,['type',...names]);
   switch(e?.type){
+    case 'offer':return has('offer','ip','login','online')&&meta(e.offer)&&address(e.ip)&&login(e.login)&&typeof e.online==='boolean';
+    case 'revoke':case 'grant':return action(e);
+    case 'ask':return has('id','request','from','ip','login')&&id(e.id)&&id(e.request)&&id(e.from)&&address(e.ip)&&login(e.login);
+    case 'relay':return has('id','key','ip','offset','link')&&id(e.id)&&id(e.key)&&address(e.ip)&&n(e.offset)&&id(e.link);
     case 'welcome':return has('version','id','token','serverName','users','textChannels','voiceChannels','history')
       && e.version===2 && id(e.id) && id(e.token) && str(e.serverName,128) && roster(e.users) && e.users.some(u=>u.id===e.id)
       && JSON.stringify(e.textChannels)===JSON.stringify(textChannels) && JSON.stringify(e.voiceChannels)===JSON.stringify(voiceChannels)

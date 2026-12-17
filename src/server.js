@@ -117,7 +117,10 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
     ({ id, name, login, voice, voiceSeq, muted, deafened });
   const roster = () => [...users.values()].map(publicUser);
 
+  const offers=require('./broker').broker({users,emit,broadcast,canWrite});
+  const shares=limiter(80,60000);
   const actions = {
+    ...offers.actions,
     chat(user, { channel, text, nonce }) {
       text = clean(text, 2000);
       if (nonce && history[channel].some(m=>m.nonce===nonce && (m.authorId===user.id || (user.login && user.login===m.login)))) return;
@@ -170,10 +173,18 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
     let url;
     try {url=new URL(req.url,'http://x')} catch {return res.writeHead(400).end()}
     const ip=req.socket.remoteAddress;
+    if(req.method==='POST'&&!url.pathname.startsWith('/push/')){
+      const deadline=setTimeout(()=>req.destroy(),120000);
+      req.once('close',()=>clearTimeout(deadline));
+    }
     const sessionUser=users.get(req.headers['x-token']);
     const user=sessionUser?.ip===ip ? sessionUser : null;
     req.on('error',()=>res.destroy());
 
+    if(/^\/(via|push)\//.test(url.pathname)) {
+      if(!shares.hit(ip))return res.writeHead(429).end();
+      return offers.route(user,req,res,url);
+    }
     if (req.method === 'GET' && url.pathname === '/info') {
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ app: 'tailtalk', name, users: users.size, locked: !!password }));
@@ -269,8 +280,10 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
         textChannels: TEXT_CHANNELS, voiceChannels: VOICE_CHANNELS,
       });
       broadcast('users', { users: roster() });
+      offers.join(user);
       res.on('close', () => {
         users.delete(token);
+        offers.leave(user);
         broadcast('users', { users: roster() });
       });
       return;
@@ -291,6 +304,7 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
           const msg = JSON.parse(body);
           if(users.get(req.headers['x-token'])!==user)return res.writeHead(401).end();
           if(!P.action(msg))return res.writeHead(400).end();
+          if(Object.hasOwn(offers.actions,msg.type)&&!shares.hit(user.ip))return res.writeHead(429).end();
           if(['chat','voice'].includes(msg.type) && msg.channel && !canWrite(user,msg.channel)) return res.writeHead(403).end();
           res.writeHead(actions[msg.type](user, msg)||204).end();
         } catch {
@@ -305,10 +319,10 @@ function startServer({ host, port, name = 'Tailtalk server', historyFile, shared
 
   // Limits for slow or excessive clients. These cover receiving a request, not the event stream.
   server.headersTimeout = 10000;
-  server.requestTimeout = 120000;
+  server.requestTimeout = 0; // relay may run for hours, enforce inactivity and per-route deadlines instead
   server.maxConnections = 128;
 
-  const heartbeat = setInterval(() => broadcast('ping', {}), 10000);
+  const heartbeat = setInterval(() => {offers.sweep();broadcast('ping', {})}, 10000);
 
   return new Promise((resolve, reject) => {
     server.once('error', (err) => { clearInterval(heartbeat); reject(err); });

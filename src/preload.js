@@ -1,9 +1,11 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 const call = (channel) => (arg) => ipcRenderer.invoke(channel, arg);
 const listen = (channel) => (fn) => ipcRenderer.on(channel, (_e, data) => fn(data));
 
 contextBridge.exposeInMainWorld('api', {
+  share:call('share'),receive:call('receive'),transfer:call('transfer'),onTransfer:listen('transfer'),
+  drop:(files,opts)=>ipcRenderer.invoke('drop',files.map(f=>webUtils.getPathForFile(f)),opts),
   self: call('self'),
   discover: call('discover'),
   host: call('host'),
