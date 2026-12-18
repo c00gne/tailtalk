@@ -38,12 +38,12 @@ test('chat, voice membership and signalling', async () => {
     assert.equal((await b.next((e) => e.type === 'chat')).message.text, 'привіт');
 
     // No signalling between people who are not in the same voice channel.
-    await a.client.send({ type: 'signal', to: wb.id, payload: { n: 1 } });
+    await a.client.send({ type: 'signal', to: wb.id, payload: { key:'1-1',description:{type:'offer',sdp:'v=0'} } });
     await a.client.send({ type: 'voice', channel: 'Lounge' });
     await b.client.send({ type: 'voice', channel: 'Lounge' });
-    await a.client.send({ type: 'signal', to: wb.id, payload: { n: 2 } });
+    await a.client.send({ type: 'signal', to: wb.id, payload: { key:'1-2',description:{type:'offer',sdp:'v=0'} } });
     const signal = await b.next((e) => e.type === 'signal');
-    assert.deepEqual([signal.from, signal.payload.n], [wa.id, 2]);
+    assert.deepEqual([signal.from, signal.payload.key], [wa.id, '1-2']);
 
     assert.equal((await probe('127.0.0.1', server.port)).users, 2);
   } finally {

@@ -10,8 +10,17 @@ const DEFAULTS = {
   name: '', address: '', mic: '', speaker: '', ns: true, echo: true, agc: true, gate: -55,
   keyMute: 'CommandOrControl+Shift+M', keyDeafen: 'CommandOrControl+Shift+D', volumes: {},
 };
-const settings = { ...DEFAULTS, ...JSON.parse(localStorage.getItem('settings') || '{}') };
-const persist = () => localStorage.setItem('settings', JSON.stringify(settings));
+const settings={...DEFAULTS,volumes:{}};
+try{
+  const saved=JSON.parse(localStorage.getItem('settings')||'{}');
+  for(const [k,v] of Object.entries(DEFAULTS)){
+    if(k!=='volumes' && typeof saved?.[k]===typeof v && (typeof v!=='string'||saved[k].length<512))settings[k]=saved[k];
+  }
+  settings.gate=Math.min(-20,Math.max(-100,settings.gate));
+  settings.volumes=Object.fromEntries(Object.entries(saved?.volumes||{}).filter(([,v])=>Number.isFinite(v)&&v>=0&&v<=1).slice(-128));
+}catch { console.warn('Using default preferences'); }
+function persist(){try{localStorage.setItem('settings',JSON.stringify(settings))}catch{ $('chatNotice').textContent='Settings storage full'; }}
+let captureEpoch=0;
 
 let me = null;           // my user id; null while not connected
 let users = [];
@@ -24,7 +33,34 @@ let deafened = false;
 let wantedVoice = null;  // rejoin this after a reconnect
 let target = null;       // host address, while we want to stay connected
 let password = '';       // kept in memory only, for reconnecting
-let retryTimer = null;
+let retryTimer = null, retryCount=0;
+const pendingMessages=new Map(), requestedPages=new Set();
+let sending=false;
+async function flush(){
+  if(sending||!me)return;
+  sending=true;
+  try{
+    for(const [nonce,msg] of pendingMessages){
+      const code=await api.send(msg);
+      if(code===204){pendingMessages.delete(nonce);continue}
+      if(code===403||code===400){
+        pendingMessages.delete(nonce);
+        $('message').value=msg.text;
+        notice('Message declined. Check your channel permissions.');
+        break;
+      }
+      notice('Message queued · waiting to retry');
+      setTimeout(flush,code===429?5200:2000);
+      break;
+    }
+  }finally{sending=false}
+}
+const showRows=timeline($('messages'),addMessage,before=>{
+  if(me&&!requestedPages.has(before)){
+    requestedPages.add(before);
+    api.send({type:'page',channel,before});
+  }
+});
 let screenStream = null;
 let selectedScreenId = null;
 
@@ -55,19 +91,26 @@ function lost(reason) {
   closePeers();
   if (!target) return;
   const message = String(reason).replace(/^Error invoking remote method '\w+': (Error: )?/, '');
+  if(wasIn&&/Wrong server password|Access denied|Use Tailtalk 2/.test(message)){
+    leaveServer().then(()=>{$('error').textContent=message});return;
+  }
   if (!wasIn) { target = null; $('error').textContent = message; return; }
+  for(const o of offers.values())o.online=false;
+  renderOffers();
   $('serverName').textContent = 'Reconnecting…';
   clearTimeout(retryTimer);
-  retryTimer = setTimeout(() => api.connect({ host: target, name: settings.name, password }).catch((e) => lost(e.message)), 3000);
+  retryTimer = setTimeout(() => api.connect({ host: target, name: settings.name, password }).catch((e) => lost(e.message)), Math.min(30000,1000*2**Math.min(5,retryCount++))+Math.random()*350);
 }
 
 async function leaveServer() {
   target = null;
+  pendingMessages.clear();password='';$('password').value='';
   clearTimeout(retryTimer);
   retryTimer = null;
   leaveVoice();
   me = null;
   await api.disconnect();
+  offers.clear();$('tasks').replaceChildren();
   $('app').hidden = true;
   $('login').hidden = false;
   $('error').textContent = '';
@@ -75,10 +118,15 @@ async function leaveServer() {
 }
 
 const handlers = {
+  removed(){leaveServer().then(()=>{$('error').textContent='Removed by the host'})},
   welcome(e) {
     clearTimeout(retryTimer);
     retryTimer = null;
     ({ id: me, users, history, textChannels, voiceChannels } = e);
+    retryCount=0;
+    requestedPages.clear();
+    offers.clear();
+    api.getPolicy().then(({hosting})=>{$('access').hidden=!hosting});
     $('login').hidden = true;
     $('app').hidden = false;
     $('error').textContent = '';
@@ -90,15 +138,34 @@ const handlers = {
     if (wantedVoice) api.send({ type: 'voice', channel: wantedVoice });
     render();
     renderMessages();
+    flush();
   },
-  users(e) { users = e.users; syncPeers(); render(); },
+  page(e) {
+    const current=history[e.channel];
+    const seen=new Set(current.map(m=>m.id));
+    history[e.channel]=[...e.messages.filter(m=>!seen.has(m.id)),...current].slice(-10000);
+    if(channel===e.channel)showRows(history[channel]);
+  },
+  users(e) {
+    const before=users.find(u=>u.id===me)?.voice;
+    users=e.users;
+    const after=users.find(u=>u.id===me)?.voice;
+    if(before&&!after&&wantedVoice)leaveVoice();
+    if(before!==after&&screenStream)stopScreenShare();
+    syncPeers();render();
+  },
   chat(e) {
-    history[e.channel].push(e.message);
-    if (e.channel === channel) addMessage(e.message);
+    const rows=history[e.channel];
+    if(rows.some(m=>m.id===e.message.id))return;
+    if(e.message.authorId===me)pendingMessages.delete(e.message.nonce);
+    rows.push(e.message);
+    if(rows.length>10000)rows.shift();
+    if(e.channel===channel)showRows(rows);
+    else document.querySelectorAll('#textChannels button').forEach((b,i)=>{if(textChannels[i]===e.channel)b.classList.add('unread')});
   },
   delete(e) {
     history[e.channel] = (history[e.channel] || []).filter((m) => m.id !== e.id);
-    if (e.channel === channel) renderMessages();
+    if (e.channel === channel) showRows(history[channel]);
   },
   signal(e) {
     const peer = peers.get(e.from);
@@ -129,9 +196,10 @@ async function openMic() {
     source.connect(gate).connect(out);
     gate.connect(analyser);
     gate.port.postMessage(settings.gate);
-    gate.port.onmessage = (e) => { $('level').style.width = `${Math.max(0, e.data + 100)}%`; };
+    gate.port.onmessage = (e) => { if($('settings').open && !document.hidden)$('level').style.width = `${Math.max(0, e.data + 100)}%`; };
     audio = { ctx, stream, source, gate, analyser, track: out.stream.getAudioTracks()[0] };
     audio.track.enabled = !muted;
+    meters();
   } catch (err) {
     ctx.close();
     throw err;
@@ -142,9 +210,9 @@ async function openMic() {
 async function reopenMic() {
   if (!audio) return;
   const current = audio;
-  current.stream.getTracks().forEach((t) => t.stop());
   const stream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
   if (audio !== current) return stream.getTracks().forEach((t) => t.stop());
+  current.stream.getTracks().forEach((t) => t.stop());
   current.source.disconnect();
   current.stream = stream;
   current.source = current.ctx.createMediaStreamSource(stream);
@@ -157,11 +225,13 @@ async function joinVoice(name) {
   joining = true;
   try {
     if (!audio) await openMic();
+    if(!me)return leaveVoice();
+    if(wantedVoice!==name)await stopScreenShare();
     wantedVoice = name;
-    api.send({ type: 'voice', channel: name });
+    if(await api.send({type:'voice',channel:name})!==204){leaveVoice();return notice('Voice access declined')}
     listDevices();
   } catch (err) {
-    alert(`Could not open the microphone: ${err.message}`);
+    notice(`Could not open the microphone: ${err.message}`);
   } finally {
     joining = false;
   }
@@ -175,6 +245,7 @@ function leaveVoice() {
   audio?.stream.getTracks().forEach((t) => t.stop());
   audio?.ctx.close();
   audio = null;
+  meters();
   speaking.clear();
   $('level').style.width = '0';
 }
@@ -207,9 +278,8 @@ function syncPeers() {
   for (const [id, info] of wanted) if (!peers.has(id)) createPeer(id, info);
 }
 
-// allowAnyRoute exists only in the automated test; the real preload never defines it.
-const routeOk = (candidate) => !!window.api.allowAnyRoute || ice.allowedCandidate(candidate);
-const safeDescription = ({ type, sdp }) => ({ type, sdp: window.api.allowAnyRoute ? sdp : ice.cleanSdp(sdp) });
+const routeOk = ice.allowedCandidate;
+const safeDescription = ({type,sdp})=>({type,sdp:ice.cleanSdp(sdp)});
 
 function createPeer(id, { key, offer }) {
   const pc = new RTCPeerConnection({ iceServers: [] }); // no STUN/TURN: Tailscale handles NAT
@@ -236,18 +306,23 @@ function createPeer(id, { key, offer }) {
       video.srcObject = new MediaStream([track]);
       tile.append(video);
       peer.videoTile = tile;
-      $('streams').hidden = false;
+      const visibility=()=>{
+        tile.hidden=track.muted||!video.videoWidth;
+        $('streams').hidden=!$('streams').querySelector('.streamTile:not([hidden])');
+      };
       $('streams').append(tile);
-      track.onmute = () => tile.classList.add('streamPaused');
-      track.onunmute = () => tile.classList.remove('streamPaused');
+      video.controls=true;
+      track.onmute=track.onunmute=video.onresize=visibility;
+      visibility();
       track.onended = () => { tile.remove(); if (!$('streams').childElementCount) $('streams').hidden = true; };
       return;
     }
     const stream = new MediaStream([track]);
     player.srcObject = stream;
     player.muted = deafened;
-    player.volume = settings.volumes[users.find((u) => u.id === id)?.name] ?? 1;
-    if (settings.speaker) player.setSinkId?.(settings.speaker).catch(() => {});
+    const userName=users.find((u)=>u.id===id)?.name;
+    player.volume=Object.hasOwn(settings.volumes,userName)?settings.volumes[userName]:1;
+    if (settings.speaker) player.setSinkId?.(settings.speaker).catch(console.warn);
     peer.source = audio.ctx.createMediaStreamSource(stream);
     peer.analyser = audio.ctx.createAnalyser();
     peer.source.connect(peer.analyser);
@@ -260,10 +335,12 @@ function createPeer(id, { key, offer }) {
 }
 
 async function stopScreenShare() {
+  captureEpoch++;
+  $('screenPicker').close();
   const stream = screenStream;
   screenStream = null;
   selectedScreenId = null;
-  api.disarmScreenSource?.().catch(() => {});
+  api.disarmScreenSource?.().catch(console.warn);
   if (stream) {
     await Promise.allSettled([...peers.values()].map((peer) => peer.videoSender.replaceTrack(null)));
     stream.getTracks().forEach((track) => track.stop());
@@ -308,12 +385,14 @@ async function openScreenPicker() {
 function beginScreenCapture() {
   if (!selectedScreenId) return;
   // Call synchronously from the click so Chromium keeps the user's display-capture gesture.
+  const epoch=++captureEpoch;
   const capture = navigator.mediaDevices.getDisplayMedia({
     video: { frameRate: { ideal: 20, max: 30 }, width: { ideal: 1920 }, height: { ideal: 1080 } },
     audio: false,
   });
   $('screenPicker').close();
   capture.then(async (stream) => {
+    if(epoch!==captureEpoch||!me||!wantedVoice)return stream.getTracks().forEach(t=>t.stop());
     screenStream = stream;
     selectedScreenId = null;
     const track = stream.getVideoTracks()[0];
@@ -350,12 +429,18 @@ async function onSignal(peer, id, { key, description, candidate }) {
     }
   } else if (candidate && routeOk(candidate.candidate)) {
     if (pc.remoteDescription) await pc.addIceCandidate(candidate);
-    else peer.candidates.push(candidate);
+    else if(peer.candidates.length<64)peer.candidates.push(candidate);
   }
 }
 
-setInterval(() => {
-  const data = new Float32Array(1024);
+let meterTimer,speakerNodes=[];
+const data=new Float32Array(1024);
+function meters(){
+  clearInterval(meterTimer);
+  if(audio&&!document.hidden)meterTimer=setInterval(sampleVoice,100);
+}
+document.addEventListener('visibilitychange',meters);
+function sampleVoice(){
   const loud = (analyser) => {
     if (!analyser) return false;
     analyser.getFloatTimeDomainData(data);
@@ -364,8 +449,8 @@ setInterval(() => {
   const check = (id, on) => (on ? speaking.add(id) : speaking.delete(id));
   if (audio && me) check(me, !muted && loud(audio.analyser));
   for (const [id, peer] of peers) check(id, loud(peer.analyser));
-  document.querySelectorAll('[data-speaker]').forEach((n) => n.classList.toggle('speaking', speaking.has(n.dataset.speaker)));
-}, 100);
+  speakerNodes.forEach((n) => n.classList.toggle('speaking', speaking.has(n.dataset.speaker)));
+}
 
 // ---------- mute / deafen ----------
 
@@ -373,22 +458,34 @@ function applyMute() {
   if (audio) audio.track.enabled = !muted;
   for (const peer of peers.values()) peer.audio.muted = deafened;
   $('muteBtn').setAttribute('aria-pressed', muted);
-  $('muteBtn').textContent = muted ? 'Muted' : 'Mute';
+  $('muteBtn').textContent = tr(muted ? 'Muted' : 'Mute');
   $('deafenBtn').setAttribute('aria-pressed', deafened);
-  $('deafenBtn').textContent = deafened ? 'Deaf' : 'Deafen';
+  $('deafenBtn').textContent = tr(deafened ? 'Deaf' : 'Deafen');
   if (me) api.send({ type: 'state', muted, deafened });
 }
 
+let soundContext,soundTimer;
 function beep(frequency) {
-  const ctx = new AudioContext();
+  const pack=window.soundPack;
+  if(pack?.name==='silent')return;
+  const kind=[260,520].includes(frequency)?'deafen':'mute';
+  const volume=kind==='deafen'?pack?.deafenVolume:window.soundVolume;
+  if(pack?.[kind]){
+    const sound=new Audio(pack[kind]);
+    sound.volume=volume??.55;
+    sound.play().catch(console.warn);return;
+  }
+  if(pack?.name==='soft')frequency*=.72;
+  const ctx = soundContext??=new AudioContext();
+  clearTimeout(soundTimer);
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
-  gain.gain.value = 0.08;
+  gain.gain.value = 0.14*(volume??.55);
   osc.frequency.value = frequency;
   osc.connect(gain).connect(ctx.destination);
   osc.start();
   osc.stop(ctx.currentTime + 0.09);
-  osc.onended = () => ctx.close();
+  soundTimer=setTimeout(()=>{ctx.close();soundContext=null},4000);
 }
 
 let mutedBeforeDeafen = false;
@@ -425,7 +522,8 @@ function avatar(name, id) {
 
 function render() {
   $('textChannels').replaceChildren(...textChannels.map((name) => {
-    const button = el('button', `channel${name === channel ? ' active' : ''}`, `# ${name}`);
+    const button = el('button', `channel${name === channel ? ' active' : ''}`, name);
+    button.prepend(icon('hash'));
     button.onclick = () => { channel = name; render(); renderMessages(); };
     return button;
   }));
@@ -434,7 +532,8 @@ function render() {
   // Do not rebuild the list while someone is dragging a volume slider.
   if (!document.activeElement?.matches('.voiceUser input')) {
     $('voiceChannels').replaceChildren(...voiceChannels.flatMap((name) => {
-      const button = el('button', `channel${name === myVoice ? ' active' : ''}`, `🔊 ${name}`);
+      const button = el('button', `channel${name === myVoice ? ' active' : ''}`, name);
+      button.prepend(icon('voice'));
       button.onclick = () => joinVoice(name);
       const rows = users.filter((u) => u.voice === name).map((u) => {
         const row = el('div', 'voiceUser');
@@ -465,6 +564,7 @@ function render() {
     row.append(avatar(u.name), label);
     return row;
   }));
+  speakerNodes=document.querySelectorAll('[data-speaker]');
   $('voicePanel').hidden = !myVoice;
   renderVoiceStatus();
 }
@@ -484,7 +584,15 @@ function addMessage(m) {
   const author = el('b', '', m.name);
   author.title = m.login ? `Tailscale account: ${m.login}` : '';
   head.append(author, el('span', 'dim', new Date(m.at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })));
-  if (m.text) {
+  const themeCard=window.decodeTheme(m.text);
+  if(themeCard){
+    const button=el('button','themeCard','Preview theme');
+    button.onclick=()=>window.previewTheme(themeCard);
+    for(const k of ['accent','base','side','accent2']){
+      const dot=el('span');dot.style.backgroundColor=themeCard[k];button.append(dot);
+    }
+    body.append(button);
+  }else if (m.text) {
     const text = el('p');
     for (const part of m.text.split(/(https?:\/\/\S+)/)) {
       if (/^https?:\/\//.test(part)) {
@@ -498,14 +606,15 @@ function addMessage(m) {
   }
   body.prepend(head);
   if (m.file) {
-    const button = el('button', 'attachment', `⬇  ${m.file.name} · ${(m.file.size / 1024 / 1024).toFixed(m.file.size < 1024 * 1024 ? 3 : 1)} MB`);
+    const button = el('button', 'attachment', `${m.file.name} · ${(m.file.size / 1024 / 1024).toFixed(m.file.size < 1024 * 1024 ? 3 : 1)} MB`);
+    button.prepend(icon('download'));
     button.onclick = async () => {
       try { await api.downloadFile({ id: m.file.id, name: m.file.name }); }
       catch (err) { $('chatNotice').textContent = err.message; }
     };
     body.append(button);
     if (/^image\/(?:png|jpeg|gif|webp|bmp|avif)$/i.test(m.file.type) && m.file.size <= 8 * 1024 * 1024) {
-      const preview = el('button', 'previewBtn', 'Preview photo');
+      const preview = el('button', 'previewBtn', tr('Preview photo'));
       preview.type = 'button';
       preview.onclick = async () => {
         preview.disabled = true;
@@ -521,22 +630,22 @@ function addMessage(m) {
       body.append(preview);
     }
   }
-  if (m.authorId === me) {
-    const remove = el('button', 'deleteMessage', 'Delete');
+  if (m.authorId === me || (m.login && m.login===users.find(u=>u.id===me)?.login)) {
+    const remove = el('button', 'deleteMessage', tr('Delete'));
     remove.title = 'Delete this message for everyone';
     remove.onclick = () => api.send({ type: 'delete', channel, id: m.id });
     head.append(remove);
   }
   row.append(avatar(m.name), body);
-  $('messages').append(row);
-  $('messages').scrollTop = $('messages').scrollHeight;
+  return row;
 }
 
 function renderMessages() {
+  renderOffers();
   $('channelName').textContent = `# ${channel}`;
-  $('message').placeholder = `Message #${channel}`;
-  $('messages').replaceChildren();
-  (history[channel] || []).forEach(addMessage);
+  $('message').placeholder = ({ru:'Написать в',uk:'Написати в',de:'Nachricht an'})[document.documentElement.lang]||'Message';
+  $('message').placeholder+=' #'+channel;
+  showRows(history[channel]||[],true);
 }
 
 // ---------- settings ----------
@@ -594,13 +703,13 @@ for (const [id, setting] of [['keyMute', 'keyMute'], ['keyDeafen', 'keyDeafen']]
 
 for (const id of ['ns', 'echo', 'agc']) {
   $(id).checked = settings[id];
-  $(id).onchange = () => { settings[id] = $(id).checked; persist(); reopenMic().catch((e) => alert(e.message)); };
+  $(id).onchange = () => { settings[id] = $(id).checked; persist(); reopenMic().catch((e) => notice(e.message)); };
 }
-$('mic').onchange = () => { settings.mic = $('mic').value; persist(); reopenMic().catch((e) => alert(e.message)); };
+$('mic').onchange = () => { settings.mic = $('mic').value; persist(); reopenMic().catch((e) => notice(e.message)); };
 $('speaker').onchange = () => {
   settings.speaker = $('speaker').value;
   persist();
-  for (const peer of peers.values()) peer.audio.setSinkId?.(settings.speaker).catch(() => {});
+  for (const peer of peers.values()) peer.audio.setSinkId?.(settings.speaker).catch(console.warn);
 };
 function showGate() {
   $('gateValue').textContent = settings.gate <= -100 ? 'off' : `${settings.gate} dB`;
@@ -621,8 +730,9 @@ async function findServers() {
   $('servers').replaceChildren(el('p', 'dim', 'Searching…'));
   const found = await api.discover();
   $('servers').replaceChildren(...(found.length ? found.map((s) => {
-    const button = el('button', '', `${s.locked ? '🔒 ' : ''}${s.server} · ${s.name} · ${s.users} online`);
+    const button = el('button', '', `${s.server} · ${s.name} · ${s.users} online`);
     button.type = 'button';
+    if(s.locked)button.prepend(icon('lock'));
     button.onclick = () => join(s.ip);
     return button;
   }) : [el('p', 'dim', 'None found. Host one, or type an address above.')]));
@@ -638,10 +748,14 @@ $('composer').onsubmit = (e) => {
   e.preventDefault();
   const text = $('message').value.trim();
   if (!text || !me) return;
-  api.send({ type: 'chat', channel, text });
+  if(pendingMessages.size>=32)return notice('Waiting for earlier messages');
+  const nonce=crypto.randomUUID();
+  pendingMessages.set(nonce,{type:'chat',channel,text,nonce});
+  flush();
   $('message').value = '';
 };
-$('attachBtn').onclick = async () => {
+$('sendHost').onclick = async () => {
+  $('shareDialog').close();
   if (!me) return $('chatNotice').textContent = 'Join a server before sending files.';
   $('chatNotice').textContent = 'Sending file…';
   try {

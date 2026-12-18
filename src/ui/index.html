@@ -2,17 +2,19 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; frame-src 'none'; form-action 'none'; connect-src 'self'; media-src 'self' data:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'">
   <title>Tailtalk</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <div id="wallpaper"></div>
+  <div id="titleBar"><span></span>Tailtalk</div>
   <section id="login">
     <form id="loginForm" class="card">
-      <h1>Tailtalk</h1>
+      <div class="brand"><svg viewBox="0 0 48 48" aria-hidden="true"><rect width="48" height="48" rx="15" fill="currentColor"/><path d="M10 24v4m7-12v16m7-22v28m7-20v12m7-9v5" stroke="var(--on-accent)" stroke-width="4" stroke-linecap="round"/></svg><h1>Tailtalk</h1><select id="language" aria-label="Language"><option value="en">English</option><option value="de">Deutsch</option><option value="ru">Русский</option><option value="uk">Українська</option></select></div>
       <p id="selfInfo" class="dim">Checking Tailscale…</p>
       <label>Your name <input id="name" maxlength="32" required></label>
+      <label>Microphone <select id="firstMic"><option value="">System default</option></select></label>
       <label>Server password <input id="password" type="password" maxlength="100" placeholder="Recommended when hosting" autocomplete="off"></label>
       <button type="button" id="hostBtn" class="primary">Host a server on this computer</button>
       <div class="or">or join a friend</div>
@@ -22,26 +24,26 @@
       <div class="row between"><span class="dim">Servers on your tailnet</span><button type="button" id="refresh">Refresh</button></div>
       <div id="servers"></div>
       <p id="error" role="alert"></p>
-      <button type="button" class="openTheme">🎨 Customize look</button>
+      <button type="button" class="openTheme">Customize look</button>
     </form>
   </section>
 
   <main id="app" hidden>
     <nav id="rail">
       <div class="serverIcon" id="serverIcon">T</div>
-      <button class="serverIcon openTheme" title="Customize look">🎨</button>
-      <button class="serverIcon leave" id="leaveServer" title="Leave server">⏻</button>
+      <button class="serverIcon openTheme" title="Customize look" data-icon="palette"></button>
+      <button class="serverIcon leave" id="leaveServer" title="Leave server" data-icon="power"></button>
     </nav>
 
     <aside id="sidebar">
-      <header><span id="serverName" class="who"></span><span class="headerButtons"><button class="openTheme" title="Customize look">🎨</button><button id="leaveServer2" title="Leave server">⏻</button></span></header>
+      <header><span id="serverName" class="who"></span><span class="headerButtons"><button class="openTheme" title="Customize look" data-icon="palette"></button><button id="leaveServer2" title="Leave server" data-icon="power"></button></span></header>
       <div class="scroll">
         <h3>Text channels</h3><div id="textChannels"></div>
         <h3>Voice channels</h3><div id="voiceChannels"></div>
       </div>
       <div id="voicePanel" hidden>
         <div><strong>Voice connected</strong><div class="dim" id="voiceStatus"></div></div>
-        <button id="shareScreen" title="Share a screen or window">▣ Share screen</button>
+        <button id="shareScreen" title="Share a screen or window">Share screen</button>
         <button id="stopShare" hidden>Stop sharing</button>
         <button id="hangup" title="Leave voice">Leave</button>
       </div>
@@ -50,22 +52,45 @@
         <div id="myName"></div>
         <button id="muteBtn" aria-pressed="false">Mute</button>
         <button id="deafenBtn" aria-pressed="false">Deafen</button>
-        <button id="settingsBtn" title="Settings">⚙</button>
+        <button id="settingsBtn" title="Settings" data-icon="settings"></button>
       </footer>
     </aside>
 
     <section id="chat">
-      <header id="channelName"></header>
+      <header class="chatHeader"><span id="channelName"></span><button id="manage">My shares</button><button id="access">Host controls</button></header>
+      <div id="offers" hidden></div>
       <div id="streams" class="streams" hidden></div>
-      <div id="messages" class="scroll"></div>
+      <div id="messages" tabindex="0" role="log" aria-label="Messages" class="scroll"></div>
       <div id="chatNotice" role="status"></div>
-      <form id="composer"><button type="button" id="attachBtn" title="Send a photo or file">＋</button><input id="message" maxlength="2000" autocomplete="off" placeholder="Write a message…"></form>
+      <form id="composer"><button type="button" id="attachBtn" title="Send a photo or file" data-icon="plus"></button><input id="message" aria-label="Message" maxlength="2000" autocomplete="off" placeholder="Write a message…"></form>
     </section>
 
     <aside id="members" class="scroll"></aside>
   </main>
 
-  <dialog id="settings">
+  <dialog id="shareDialog" aria-labelledby="shareTitle">
+    <h2 id="shareTitle">Send from my PC</h2>
+    <p class="dim">Available while you’re online. If a direct connection fails, the host forwards the stream.</p>
+    <label>Allowed Tailscale logins <input id="allowed" placeholder="Everyone, or comma-separated logins"></label>
+    <div class="row"><label>Expiry in minutes <input id="expiry" type="number" min="0" max="525600" value="60"></label>
+    <label>Download limit <input id="limit" type="number" min="0" max="10000" value="0"></label></div>
+    <p class="dim">Zero means unlimited.</p>
+    <label class="check"><input type="checkbox" id="ask"> Ask me before each download</label>
+    <label class="check"><input type="checkbox" id="rememberOffer"> Offer to restore on next launch</label>
+    <div class="row"><button id="sendPC" class="primary">Choose files</button><button id="sendFolder">Choose folder</button></div>
+    <hr><button id="sendHost">Upload to host · 100 MB</button>
+    <p class="dim">Available while you’re offline. Everyone on this server can download it.</p>
+    <button data-close>Cancel</button>
+  </dialog>
+  <dialog id="jobs" aria-labelledby="jobsTitle"><h2 id="jobsTitle">My shares</h2><div id="tasks"></div><button id="stopAll">Stop all offers</button> <button data-close>Done</button></dialog>
+  <dialog id="rights" aria-labelledby="rightsTitle"><h2 id="rightsTitle">Host controls</h2>
+    <p class="dim">Enter comma-separated Tailscale logins. Empty lists allow everyone. Channel lists control sending and joining voice.</p>
+    <label>Allow-list <input id="allowList"></label><label>Banned <input id="banList"></label>
+    <div id="channelRules"></div><label class="check"><input type="checkbox" id="encrypt"> Encrypt local chat history</label>
+    <div id="kickList"></div><button id="saveRights" class="primary">Save</button> <button data-close>Cancel</button>
+  </dialog>
+  <dialog id="settings" aria-label="Settings">
+    <input id="searchSettings" type="search" aria-label="Search settings" placeholder="Search settings">
     <h2>Voice settings</h2>
     <label>Microphone <select id="mic"></select></label>
     <label>Speakers <select id="speaker"></select></label>
@@ -77,8 +102,10 @@
     </label>
     <div id="meter"><div id="level"></div><div id="mark"></div></div>
     <p class="dim">The meter moves while you are in a voice channel. Set the line just above your room noise.</p>
+    <button id="testMic">Test microphone</button>
     <h2>Performance</h2>
     <label class="check"><input type="checkbox" id="lowMemory"> Low memory mode (no GPU, restart needed)</label>
+    <button id="exportLog">Export diagnostics</button>
     <h2>Shared files</h2>
     <p class="dim">Files sent in chat are stored here on this computer and can be downloaded by everyone in this server.</p>
     <p id="shareFolderPath" class="dim"></p>
@@ -103,15 +130,41 @@
   <aside id="themeEditor" hidden aria-label="Theme editor">
     <header>Customize <button id="closeTheme">Done</button></header>
     <div class="scroll">
-      <h2>Presets</h2><div id="presets"></div>
+      <div class="row"><button id="undo">Undo</button><button id="redo">Redo</button><button id="resetTheme">Reset</button></div>
+      <label>Profile <input id="profileName" maxlength="36" placeholder="My setup"></label>
+      <div class="row"><select id="profiles" aria-label="Profiles"></select><button id="saveProfile">Save</button><button id="loadProfile">Load</button></div>
+      <h2>Presets</h2><div id="presets"></div><button id="randomize">Surprise me</button>
+      <label class="check"><input type="checkbox" data-theme="auto"> Follow system light / dark</label>
+      <h2>Liquid Glass</h2>
+      <label class="check"><input type="checkbox" data-theme="mica"> Windows 11 Mica</label>
+      <label>Quality <select data-theme="quality"><option value="off">Off</option><option value="lite">Lite</option><option value="full">Full</option></select></label>
+      <div id="glassOptions"></div>
       <h2>Colours</h2>
       <div class="swatches"><label class="swatch"><input type="color" data-theme="base"> Chat</label><label class="swatch"><input type="color" data-theme="side"> Sidebar</label><label class="swatch"><input type="color" data-theme="rail"> Edge</label><label class="swatch"><input type="color" data-theme="text"> Text</label><label class="swatch"><input type="color" data-theme="accent"> Accent</label><label class="swatch"><input type="color" data-theme="accent2"> Gradient</label></div>
       <h2>Background</h2>
+      <label>Middle colour <input type="color" data-theme="middle"></label>
+      <label>Effect <select data-theme="motion"><option value="none">Still</option><option value="flow">Animated gradient</option><option value="aurora">Aurora</option></select></label>
+      <label>Slideshow <input type="file" id="slides" accept="image/*" multiple></label>
+      <button id="sampleColor">Palette from wallpaper</button>
       <label class="check"><input type="checkbox" data-theme="gradient"> Gradient from Accent to Gradient colour</label>
       <label>Photo <input type="file" id="wallpaperFile" accept="image/*"></label>
       <button id="removeWallpaper">Remove photo</button>
       <label>Blur <input type="range" data-theme="blur" min="0" max="30" step="1"></label><label>Darken or fade <input type="range" data-theme="dim" min="0" max="90" step="1"></label><label>Panel opacity <input type="range" data-theme="opacity" min="20" max="100" step="1"></label>
+      <h2>Identity</h2>
+      <label>Local avatar <input type="file" id="avatarImage" accept="image/png,image/jpeg,image/webp"></label>
+      <label>Name colour <input type="color" data-theme="nameColor"></label>
+      <label>Status <input maxlength="64" data-theme="status"></label>
       <h2>Layout</h2>
+      <label>Message style <select data-theme="style"><option value="flat">Flat</option><option value="bubbles">Bubbles</option><option value="irc">IRC</option><option value="compact">Compact</option></select></label>
+      <label>Chat text size <input type="range" min="12" max="24" data-theme="chatSize"></label>
+      <label>Sidebar width <input type="range" min="230" max="350" data-theme="sidebarWidth"></label>
+      <label>Members width <input type="range" min="160" max="300" data-theme="memberWidth"></label>
+      <label>System font <select id="fontList" data-theme="family"><option value="">Default</option></select></label>
+      <label>Sound pack <select data-theme="sounds"><option value="classic">Classic</option><option value="soft">Soft</option><option value="silent">Silent</option></select></label>
+      <label>Mute sound <input id="muteSound" type="file" accept="audio/wav,audio/mpeg"></label>
+      <label>Deafen sound <input id="deafenSound" type="file" accept="audio/wav,audio/mpeg"></label>
+      <label>Deafen volume <input type="range" min="0" max="100" data-theme="deafenVolume"></label>
+      <label>Sound volume <input type="range" min="0" max="100" data-theme="sound"></label>
       <label>Gaps between panels <input type="range" data-theme="gap" min="0" max="20" step="1"></label><label>Corner roundness <input type="range" data-theme="radius" min="0" max="24" step="1"></label><label>Text size <input type="range" data-theme="size" min="12" max="18" step="1"></label>
       <label>Font <select data-theme="font"><option value="system">System</option><option value="mono">Monospace</option><option value="serif">Serif</option><option value="rounded">Rounded</option></select></label>
       <label class="check"><input type="checkbox" data-theme="compact"> Compact messages</label>
@@ -119,16 +172,26 @@
       <label class="check"><input type="checkbox" data-theme="members"> Show member list</label>
       <label class="check"><input type="checkbox" data-theme="showRail"> Show edge bar</label>
       <h2>Custom CSS</h2>
+      <p class="dim">Only .msg, .msg p, .msg a and .msg b can change colour, weight, italic or underline.</p>
       <textarea data-theme="css" rows="6" spellcheck="false" placeholder=".msg b { color: hotpink; }"></textarea>
       <h2>Share</h2>
+      <button id="themeSend">Share colours in chat</button>
       <div class="row"><button id="exportTheme">Export theme</button><label class="fileButton">Import theme<input type="file" id="importTheme" accept=".json"></label></div>
       <p id="themeError" role="alert"></p>
       <p class="dim">Ctrl+Shift+Backspace resets the look if custom CSS breaks it.</p>
     </div>
   </aside>
 
+  <svg width="0" height="0" aria-hidden="true" style="position:absolute"><filter id="lens" x="0%" y="0%" width="100%" height="100%"><feTurbulence type="fractalNoise" baseFrequency=".014" numOctaves="2" result="wave"/><feDisplacementMap in="SourceGraphic" in2="wave" id="displace" scale="4" xChannelSelector="R" yChannelSelector="G"/></filter></svg>
+  <dialog id="themePreview"><h2>Preview theme</h2><p>Only colours and message style will change.</p><button id="themeAccept" class="primary">Apply</button> <button id="themeRevert">Cancel</button></dialog>
+  <div id="toast" role="status" hidden></div>
   <script src="ice.js"></script>
+  <script src="theme-safe.js"></script>
   <script src="theme.js"></script>
+  <script src="timeline.js"></script>
   <script src="app.js"></script>
+  <script src="sharing.js"></script>
+  <script src="interface.js"></script>
+  <script src="languages.js"></script>
 </body>
 </html>

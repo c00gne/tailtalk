@@ -1,19 +1,31 @@
 {
   "name": "tailtalk",
-  "version": "1.2.0",
+  "version": "2.0.0",
   "description": "Voice and text chat over your Tailscale network",
   "main": "src/main.js",
   "scripts": {
     "start": "npm run prepare:electron && electron .",
-    "test": "node --test test/server.test.js",
+    "test": "node --test test/*.test.js",
+    "desktop": "node test/desktop-run.cjs",
+    "bench": "node test/desktop-run.cjs bench",
+    "lint": "node test/check.cjs",
     "prepare:electron": "node node_modules/electron/install.js",
     "dist": "npm run prepare:electron && electron-builder --win portable"
   },
   "devDependencies": {
     "electron": "45.7.0",
+    "playwright-core": "1.66.0",
     "electron-builder": "26.18.0"
   },
   "build": {
+    "electronLanguages": ["en-US", "ru", "uk", "de"],
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true
+    },
     "appId": "local.tailtalk",
     "productName": "Tailtalk",
     "artifactName": "Tailtalk-${version}-${os}-${arch}.${ext}",
@@ -28,6 +40,7 @@
     ]
   },
   "overrides": {
+    "app-builder-lib": { "semver": "^7.8.6" },
     "tar": "^8.1.8",
     "glob": "^15.0.3",
     "minimatch": "^11.0.13"

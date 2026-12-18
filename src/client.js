@@ -10,38 +10,53 @@ const MAX_FILE_BYTES = 100 * 1024 * 1024;
 const PREVIEW_BYTES = 8 * 1024 * 1024;
 const MIME_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp', '.avif': 'image/avif' };
 
-const HEADERS = { 'x-tailtalk-client': '1' };
+const {mark,space}=require('./transfer');
+const P=require('./protocol');
+const HEADERS = { 'x-tailtalk-version':'2', 'x-tailtalk-client': '1' };
 
 function connect({ ip, port, name, password = '', onEvent, onClose }) {
   let token = null;
   let closed = false;
-  let queue = Promise.resolve();
+  let queue = Promise.resolve(), pending=0;
+  const controller=new AbortController();
 
   const finish = (reason) => {
     if (closed) return;
     closed = true;
+    controller.abort();
     req.destroy();
     onClose(reason);
   };
 
   const req = http.get({ host: ip, port, path: `/events?name=${encodeURIComponent(name)}`, agent: false,
     headers: { ...HEADERS, 'x-password': encodeURIComponent(password) } }, (res) => {
-    const refused = { 401: 'Wrong server password', 429: 'Too many wrong passwords. Wait a minute.' };
+    const refused = { 426:'Use Tailtalk 2 on both computers',403:'Access denied by host',401: 'Wrong server password', 429: 'Too many wrong passwords. Wait a minute.' };
     if (res.statusCode !== 200) return finish(refused[res.statusCode] || `Server refused the connection (${res.statusCode})`);
-    let buffer = '';
+    let buffer='',events=0,bytes=0,startWindow=Date.now();
     res.setEncoding('utf8');
     res.on('data', (chunk) => {
-      buffer += chunk;
-      if (buffer.length > 16e6) return finish('Host sent too much data');
-      let end;
-      while ((end = buffer.indexOf('\n\n')) !== -1) {
-        const line = buffer.slice(0, end);
-        buffer = buffer.slice(end + 2);
-        const event = JSON.parse(line.slice(6));
-        if (event.type === 'welcome') token = event.token;
-        if (event.type !== 'ping') onEvent(event);
+      if(Date.now()-startWindow>1000){events=0;bytes=0;startWindow=Date.now()}
+      bytes+=chunk.length;
+      if(bytes>8000000)return finish('Event data limit exceeded');
+      buffer+=chunk;
+      if(buffer.length>2500000)return finish('Host sent too much data');
+      let start=0,end;
+      while((end=buffer.indexOf('\n\n',start))!==-1){
+        if(++events>1000)return finish('Event rate limit exceeded');
+        let e;
+        try{
+          if(!buffer.startsWith('data: ',start))throw Error();
+          e=JSON.parse(buffer.slice(start+6,end));
+          if(e?.type==='welcome' && e.version!==2)return finish('Use Tailtalk 2 on both computers');
+          if(!P.event(e)||(!token)!==(e.type==='welcome'))throw Error();
+        }catch{return finish('Invalid event from host')}
+        start=end+2;
+        if(e.type==='welcome'){token=e.token;delete e.token}
+        if(e.type!=='ping')onEvent(e);
       }
+      if(start)buffer=buffer.slice(start);
     });
+    res.on('error',()=>finish('Connection interrupted'));
     res.on('close', () => finish('Connection to the host was lost'));
   });
   req.on('error', (err) => finish(err.message));
@@ -49,15 +64,15 @@ function connect({ ip, port, name, password = '', onEvent, onClose }) {
   req.setTimeout(25000, () => finish('Host is not responding'));
 
   const post = (message) => new Promise((resolve) => {
-    if (!token || closed) return resolve();
+    if (!token || closed || !P.action(message)) return resolve(400);
     const body = JSON.stringify(message);
     const out = http.request({
-      host: ip, port, path: '/send', method: 'POST', timeout: 5000,
+      signal:controller.signal, host: ip, port, path: '/send', method: 'POST', timeout: 5000,
       headers: { ...HEADERS, 'x-token': token, 'content-length': Buffer.byteLength(body) },
-    }, (res) => { res.resume(); res.on('end', resolve); });
+    }, (res) => { resolve(res.statusCode);res.destroy(); });
     out.on('timeout', () => out.destroy());
-    out.on('error', () => {});
-    out.on('close', resolve);
+    out.on('error', () => resolve(0));
+    out.on('close', ()=>resolve(0));
     out.end(body);
   });
 
@@ -69,18 +84,20 @@ function connect({ ip, port, name, password = '', onEvent, onClose }) {
     const type = MIME_TYPES[path.extname(name).toLowerCase()] || 'application/octet-stream';
     return new Promise((resolve, reject) => {
       if (!token || closed) return reject(new Error('Not connected to a server'));
-      const out = http.request({ host: ip, port, path: '/upload', method: 'POST', timeout: 120000,
+      const out = http.request({ signal:controller.signal, host: ip, port, path: '/upload', method: 'POST', timeout: 120000,
         headers: { ...HEADERS, 'x-token': token, 'x-file-name': encodeURIComponent(name),
           'x-file-type': type, 'x-channel': channel, 'content-length': stat.size } }, (res) => {
         let response = '';
+        res.on('error',reject);
         res.setEncoding('utf8');
-        res.on('data', (c) => { response += c; });
+        res.on('data', (c) => { response += c; if(response.length>4096)res.destroy(new Error('Invalid upload response')); });
         res.on('end', () => {
           if (res.statusCode !== 201) return reject(new Error(`Upload failed (${res.statusCode})`));
-          try { resolve(JSON.parse(response)); } catch { reject(new Error('Host returned an invalid upload response')); }
+          try { const f=JSON.parse(response);if(!P.file(f))throw Error();resolve(f); } catch { reject(new Error('Host returned an invalid upload response')); }
         });
       });
-      const input = fs.createReadStream(filePath);
+      const input = fs.createReadStream(filePath,{end:stat.size-1});
+      out.once('close',()=>input.destroy());
       out.on('timeout', () => out.destroy(new Error('Upload timed out')));
       out.on('error', reject);
       input.on('error', (err) => out.destroy(err));
@@ -90,7 +107,7 @@ function connect({ ip, port, name, password = '', onEvent, onClose }) {
 
   const requestDownload = (id) => new Promise((resolve, reject) => {
     if (!token || closed) return reject(new Error('Not connected to a server'));
-    const out = http.get({ host: ip, port, path: `/download/${encodeURIComponent(id)}`, timeout: 30000, agent: false,
+    const out = http.get({ signal:controller.signal, host: ip, port, path: `/download/${encodeURIComponent(id)}`, timeout: 30000, agent: false,
       headers: { ...HEADERS, 'x-token': token } }, (res) => {
       if (res.statusCode !== 200) { res.resume(); return reject(new Error(`Download failed (${res.statusCode})`)); }
       resolve(res);
@@ -113,11 +130,17 @@ function connect({ ip, port, name, password = '', onEvent, onClose }) {
       done(received > MAX_FILE_BYTES ? new Error('File is larger than 100 MB') : null, chunk);
     } });
     try {
+      res.on('error',()=>outOfBand=true);
+      let outOfBand=false;
+      await space(path.dirname(destination),expected);
+      if(outOfBand)throw Error('Connection interrupted');
       await pipeline(res, cap, fs.createWriteStream(temporary, { flags: 'wx' }));
       if (received !== expected) throw new Error('Download ended before the complete file arrived');
+      await mark(temporary);
       await fs.promises.rename(temporary, destination);
     } catch (err) {
-      await fs.promises.rm(temporary, { force: true }).catch(() => {});
+      res.destroy();
+      await fs.promises.rm(temporary, { force: true }).catch(console.warn);
       throw err;
     }
   };
@@ -142,11 +165,22 @@ function connect({ ip, port, name, password = '', onEvent, onClose }) {
 
   return {
     // Sent one at a time so signalling messages keep their order.
-    send(message) { queue = queue.then(() => post(message)); return queue; },
+    send(message) {
+      if(pending>=128)return Promise.resolve(429);
+      pending++;
+      queue=queue.then(()=>post(message)).catch(()=>0).finally(()=>pending--);
+      return queue;
+    },
+    relay(route,signal,headers={},method='GET'){
+      if(!token||closed)throw Error('Disconnected');
+      const request=http.request({host:ip,port,path:route,method,signal,agent:false,headers:{...HEADERS,...headers,'x-token':token}});
+      request.setTimeout(30000,()=>request.destroy(Error('Relay timed out')));
+      return request;
+    },
     uploadFile,
     downloadFile,
     previewFile,
-    close() { closed = true; req.destroy(); },
+    close() { controller.abort();closed = true; req.destroy(); },
   };
 }
 
@@ -158,12 +192,12 @@ function probe(ip, port) {
       res.on('end', () => {
         try {
           const info = JSON.parse(body);
-          resolve(info.app === 'tailtalk' ? info : null);
+          resolve(info.app === 'tailtalk' && P.str(info.name,128) && P.n(info.users,32) && typeof info.locked==='boolean' ? info : null);
         } catch { resolve(null); }
       });
     });
     req.on('timeout', () => req.destroy());
-    req.on('error', () => {});
+    req.on('error', () => resolve(null));
     req.on('close', () => resolve(null));
   });
 }
