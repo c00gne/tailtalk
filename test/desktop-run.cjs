@@ -155,14 +155,19 @@ async function run(){
   await guest.click('.themeCard');
   await guest.click('#themeRevert');
   await page.click('#attachBtn');
-  const source=path.join(fs.realpathSync.native(await apps[0].evaluate(({app})=>app.getPath('userData'))),'notes.txt');
-  const dest=path.join(await apps[1].evaluate(({app})=>app.getPath('userData')),'download.txt');
+  const profile=async instance=>fs.realpathSync.native(await instance.evaluate(({app})=>app.getPath('userData')));
+  const source=path.join(await profile(apps[0]),'notes.txt');
+  const dest=path.join(await profile(apps[1]),'download.txt');
   fs.writeFileSync(source,'Tailtalk desktop transfer');
   await apps[0].evaluate(({dialog},f)=>{dialog.showOpenDialog=async()=>({canceled:false,filePaths:[f]})},source);
   await apps[1].evaluate(({dialog},f)=>{dialog.showSaveDialog=async()=>({canceled:false,filePath:f})},dest);
   await page.click('#sendPC');
   await guest.click('#offers button');
-  await guest.waitForFunction(()=>document.getElementById('toast').textContent.includes('Saved'),null,{timeout:15000});
+  await guest.waitForFunction(()=>document.getElementById('toast').textContent.includes('Saved'),null,{timeout:15000})
+    .catch(async err=>{
+      console.error('Download status',await guest.locator('#tasks').textContent(),await guest.locator('#toast').textContent());
+      throw err;
+    });
   assert.equal(fs.readFileSync(dest,'utf8'),'Tailtalk desktop transfer');
   if(await guest.locator('#jobs').isVisible())await guest.click('#jobs [data-close]');
   await page.click('#manage');
