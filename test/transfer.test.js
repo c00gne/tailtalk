@@ -10,7 +10,7 @@ const {shares}=require('../src/shares');
 const {once}=require('node:events');
 const {EventEmitter}=require('node:events');
 async function folder(t){
-  const root=await fs.mkdtemp(path.join(os.tmpdir(),'tt-share-'));
+  const root=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'tt-share-'));
   t.after(()=>fs.rm(root,{recursive:true,force:true,maxRetries:3}));
   return root;
 }
@@ -133,4 +133,14 @@ test('parallel transfers stay independent and mid-stream edits abort',async t=>{
       first=false;await fs.appendFile(src,'changed');
     }
   },/changed/);
+});
+test('junctions are rejected both as a root and as a hidden parent',async t=>{
+  const root=await folder(t);
+  const target=path.join(root,'target');
+  const linked=path.join(root,'junction');
+  await fs.mkdir(target);
+  await fs.writeFile(path.join(target,'private.txt'),'unshared');
+  await fs.symlink(target,linked,process.platform==='win32'?'junction':'dir');
+  await assert.rejects(snapshot(linked),/Links|Linked/);
+  await assert.rejects(snapshot(path.join(linked,'private.txt')),/Linked/);
 });

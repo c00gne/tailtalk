@@ -155,7 +155,7 @@ async function run(){
   await guest.click('.themeCard');
   await guest.click('#themeRevert');
   await page.click('#attachBtn');
-  const source=path.join(await apps[0].evaluate(({app})=>app.getPath('userData')),'notes.txt');
+  const source=path.join(fs.realpathSync.native(await apps[0].evaluate(({app})=>app.getPath('userData'))),'notes.txt');
   const dest=path.join(await apps[1].evaluate(({app})=>app.getPath('userData')),'download.txt');
   fs.writeFileSync(source,'Tailtalk desktop transfer');
   await apps[0].evaluate(({dialog},f)=>{dialog.showOpenDialog=async()=>({canceled:false,filePaths:[f]})},source);

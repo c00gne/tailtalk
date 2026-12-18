@@ -3,7 +3,7 @@ const fs=require('node:fs/promises');
 const path=require('node:path');
 const os=require('node:os');
 async function measure(){
-  const root=await fs.mkdtemp(path.join(os.tmpdir(),'tt-benchmark-'));
+  const root=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'tt-benchmark-'));
   try{
     const src=path.join(root,'payload.bin');
     const f=await fs.open(src,'wx');
