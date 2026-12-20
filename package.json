@@ -10,7 +10,7 @@
     "dist": "npm run prepare:electron && electron-builder --win portable"
   },
   "devDependencies": {
-    "electron": "45.7.0",
+    "electron": "45.8.1",
     "electron-builder": "26.18.0"
   },
   "build": {
